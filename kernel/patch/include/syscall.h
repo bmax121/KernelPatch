@@ -167,39 +167,46 @@ hook_err_t hook_compat_syscalln(int nr, int narg, void *before, void *after, voi
 void unhook_compat_syscalln(int nr, void *before, void *after);
 
 /**
- * @brief Install the single el0_svc_common hook that backs hook_syscalln.
+ * @brief Install the single invoke_syscall / el0_svc_common hook that backs
+ * hook_syscalln_gated.
  *
  * Must run after bypass_kcfi() and after syscall_init() so the syscall-wrapper
- * detection is available. On failure (or when el0_svc_common cannot be
- * resolved) hook_syscalln transparently keeps using the per-syscall mechanism.
+ * detection is available. On failure (or when neither symbol can be resolved)
+ * hook_syscalln_gated transparently falls back to the per-syscall mechanism.
  */
 void syscall_dispatch_init(void);
 
 /**
- * @brief Non-zero once the global el0_svc_common hook is active.
+ * @brief Non-zero once the global syscall dispatcher hook is active.
  */
 int syscall_hook_global_enabled(void);
 
 /**
+ * @brief Non-zero when the gated global dispatcher supports skip_origin
+ * (i.e. hooked at invoke_syscall granularity rather than el0_svc_common).
+ */
+int syscall_hook_dispatch_can_skip(void);
+
+/**
  * @brief Register the uid gate the dispatcher evaluates once per syscall before
- * dispatching any callback. Returning 0 from @param gate suppresses every
- * callback for that syscall (except slots registered with bypass_gate), so
- * callbacks do not each need their own root check. Passing NULL disables it.
+ * dispatching any gated callback. Returning 0 from @param gate suppresses every
+ * gated callback for that syscall, so callbacks do not each need their own root
+ * check. Passing NULL disables it.
  */
 void syscall_hook_set_gate(int (*gate)(void));
 
 /**
- * @brief Per-syscall hook that preserves the original mechanism, including
- * skip_origin support.
+ * @brief Gated syscall hooks routed through the single global dispatcher when
+ * active (sharing one trampoline and skipping callbacks when the uid gate denies),
+ * falling back to the per-syscall mechanism otherwise. Honours skip_origin
+ * when syscall_hook_dispatch_can_skip() is non-zero.
  */
-hook_err_t hook_syscalln_legacy(int nr, int narg, void *before, void *after, void *udata);
+hook_err_t hook_syscalln_gated(int nr, int narg, void *before, void *after, void *udata);
 
-/**
- * @brief Register a syscall hook whose before callback may set skip_origin to
- * suppress the real syscall. Uses the global dispatcher when it is hooked at
- * invoke_syscall (handler granularity), otherwise falls back to the per-syscall
- * mechanism. Used by the magic supercall.
- */
-hook_err_t hook_syscalln_override(int nr, int narg, void *before, void *after, void *udata);
+void unhook_syscalln_gated(int nr, void *before, void *after);
+
+hook_err_t hook_compat_syscalln_gated(int nr, int narg, void *before, void *after, void *udata);
+
+void unhook_compat_syscalln_gated(int nr, void *before, void *after);
 
 #endif

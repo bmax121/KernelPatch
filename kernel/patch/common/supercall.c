@@ -395,6 +395,12 @@ int is_trusted_manager_uid(uid_t uid)
 static void before(hook_fargs6_t *args, void *udata)
 {
     int uid = current_uid();
+    int trusted_mgr = is_trusted_manager_uid(uid);
+    int su_allow = !trusted_mgr && is_su_allow_uid(uid);
+    /* Match su_syscall_gate(): reject unprivileged callers before reading
+     * arg0 or calling auth_superkey(), eliminating the syscall 45 timing
+     * oracle even on the per-syscall fallback path. */
+    if (uid != 0 && !trusted_mgr && !su_allow) return;
     if (get_ap_mod_exclude(uid)) return;
 
     int is_trusted_caller = 0;
@@ -408,10 +414,10 @@ static void before(hook_fargs6_t *args, void *udata)
         is_authed = !auth_superkey(key);
         is_trusted_caller = is_authed;
     }
-    if (is_trusted_manager_uid(uid)) {
+    if (trusted_mgr) {
         is_trusted_caller = 1;
         is_authed = 1;
-    } else if (is_su_allow_uid(uid)) {
+    } else if (su_allow) {
         is_trusted_caller = 1;
     }
 
@@ -438,11 +444,13 @@ int supercall_install()
 {
     int rc = 0;
 
-    /* The magic supercall short-circuits the real syscall. hook_syscalln_override
-     * routes it through the global dispatcher when that is hooked at
-     * invoke_syscall, so syscall 45 uses the same single trampoline as every
-     * other syscall; it falls back to the per-syscall hook otherwise. */
-    hook_err_t err = hook_syscalln_override(__NR_supercall, 6, before, 0, 0);
+    /* Route syscall 45 through the gated global dispatcher whenever
+     * invoke_syscall granularity is active so skip_origin works and
+     * unprivileged callers never touch a per-syscall hook on sys_truncate;
+     * otherwise fall back to hook_syscalln() (before() still uid-gates). */
+    hook_err_t err = syscall_hook_dispatch_can_skip()
+                         ? hook_syscalln_gated(__NR_supercall, 6, before, 0, 0)
+                         : hook_syscalln(__NR_supercall, 6, before, 0, 0);
     if (err) {
         log_boot("install supercall hook error: %d\n", err);
         rc = err;

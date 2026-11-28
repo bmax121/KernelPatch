@@ -571,22 +571,22 @@ int su_compat_init()
 
     // if (!enable) return;
 
-    rc = hook_syscalln(__NR_execve, 3, before_execve, 0, (void *)0);
+    rc = hook_syscalln_gated(__NR_execve, 3, before_execve, 0, (void *)0);
     log_boot("hook __NR_execve rc: %d\n", rc);
 
     /* Android init may execute commands through execveat().  Keep the
      * SUPERCMD/su redirection on both entry points; otherwise /system/bin/
      * truncate is executed literally and every apd bootstrap command exits
      * with status 1. */
-    rc = hook_syscalln(__NR_execveat, 5, before_execveat, 0, (void *)0);
+    rc = hook_syscalln_gated(__NR_execveat, 5, before_execveat, 0, (void *)0);
     log_boot("hook __NR_execveat rc: %d\n", rc);
 
     // __NR_execve 11
-    rc = hook_compat_syscalln(11, 3, before_execve, 0, (void *)1);
+    rc = hook_compat_syscalln_gated(11, 3, before_execve, 0, (void *)1);
     log_boot("hook 32 __NR_execve rc: %d\n", rc);
 
     // __NR_execveat 387 on arm64 compat
-    rc = hook_compat_syscalln(387, 5, before_execveat, 0, (void *)1);
+    rc = hook_compat_syscalln_gated(387, 5, before_execveat, 0, (void *)1);
     log_boot("hook 32 __NR_execveat rc: %d\n", rc);
 
     su_register_path_probe_hooks();
@@ -633,26 +633,26 @@ static void su_register_path_probe_hooks(void)
      * check; without the global dispatcher it must do the check itself. */
     void *gated = syscall_hook_global_enabled() ? (void *)1 : (void *)0;
 
-    rc = hook_syscalln(__NR3264_fstatat, 4, su_handler_arg1_ufilename_before, 0, gated);
+    rc = hook_syscalln_gated(__NR3264_fstatat, 4, su_handler_arg1_ufilename_before, 0, gated);
     log_boot("hook __NR3264_fstatat rc: %d\n", rc);
 
-    rc = hook_syscalln(__NR_faccessat, 3, su_handler_arg1_ufilename_before, 0, gated);
+    rc = hook_syscalln_gated(__NR_faccessat, 3, su_handler_arg1_ufilename_before, 0, gated);
     log_boot("hook __NR_faccessat rc: %d\n", rc);
 
     /* 32-bit compat probes: fstatat64(327) / faccessat(334) */
-    rc = hook_compat_syscalln(327, 4, su_handler_arg1_ufilename_before, 0, gated);
+    rc = hook_compat_syscalln_gated(327, 4, su_handler_arg1_ufilename_before, 0, gated);
     log_boot("hook 32 __NR_fstatat64 rc: %d\n", rc);
 
-    rc = hook_compat_syscalln(334, 3, su_handler_arg1_ufilename_before, 0, gated);
+    rc = hook_compat_syscalln_gated(334, 3, su_handler_arg1_ufilename_before, 0, gated);
     log_boot("hook 32 __NR_faccessat rc: %d\n", rc);
 }
 
 static void su_unregister_path_probe_hooks(void)
 {
-    unhook_syscalln(__NR3264_fstatat, su_handler_arg1_ufilename_before, 0);
-    unhook_syscalln(__NR_faccessat, su_handler_arg1_ufilename_before, 0);
-    unhook_compat_syscalln(327, su_handler_arg1_ufilename_before, 0);
-    unhook_compat_syscalln(334, su_handler_arg1_ufilename_before, 0);
+    unhook_syscalln_gated(__NR3264_fstatat, su_handler_arg1_ufilename_before, 0);
+    unhook_syscalln_gated(__NR_faccessat, su_handler_arg1_ufilename_before, 0);
+    unhook_compat_syscalln_gated(327, su_handler_arg1_ufilename_before, 0);
+    unhook_compat_syscalln_gated(334, su_handler_arg1_ufilename_before, 0);
 }
 
 void sucompat_init()

@@ -333,12 +333,9 @@ KP_EXPORT_SYMBOL(inline_unwrap_syscalln);
  * reads regs->regs[] exactly as it did under the per-syscall hook, and
  * syscall_argn_p() still writes straight into the live register frame.
  *
- * skip_origin (only used by the magic supercall) is honoured only when the hook
- * target is invoke_syscall, i.e. at handler granularity: there it suppresses the
- * real syscall while el0_svc_common still runs syscall_trace_enter/exit around it.
- * If only el0_svc_common could be resolved, skip_origin is refused (it would skip
- * that whole function) and such callers fall back to hook_syscalln_legacy().
- */
+ * When hooked at invoke_syscall (handler granularity), skip_origin is honoured
+ * by hook_syscalln_gated(); when fallen back to el0_svc_common, skip_origin is
+ * not supported so callers requiring skip_origin use hook_syscalln() instead. */
 #define SYSCALL_HOOK_SLOT_NUM 64
 /* More than this many callbacks on one syscall number would be unusual; the
  * excess is skipped rather than overflowing the dispatch stack frame. */
@@ -473,6 +470,12 @@ int syscall_hook_global_enabled(void)
     return syscall_hook_global;
 }
 KP_EXPORT_SYMBOL(syscall_hook_global_enabled);
+
+int syscall_hook_dispatch_can_skip(void)
+{
+    return syscall_hook_global && syscall_hook_handler_granular;
+}
+KP_EXPORT_SYMBOL(syscall_hook_dispatch_can_skip);
 
 /* Register the single uid gate evaluated once per syscall before dispatching any
  * callback. Passing NULL disables gating (all callbacks run). */
@@ -661,7 +664,6 @@ KP_EXPORT_SYMBOL(syscall_dispatch_init);
 
 hook_err_t hook_syscalln(int nr, int narg, void *before, void *after, void *udata)
 {
-    if (syscall_hook_global) return syscall_hook_add(nr, 0, before, after, udata, 0, 0);
     if (sys_call_table) return fp_wrap_syscalln(nr, narg, 0, before, after, udata);
     return inline_wrap_syscalln(nr, narg, 0, before, after, udata);
 }
@@ -669,7 +671,6 @@ KP_EXPORT_SYMBOL(hook_syscalln);
 
 void unhook_syscalln(int nr, void *before, void *after)
 {
-    if (syscall_hook_global) return syscall_hook_remove(nr, 0, before, after);
     if (sys_call_table) return fp_unwrap_syscalln(nr, 0, before, after);
     return inline_unwrap_syscalln(nr, 0, before, after);
 }
@@ -677,43 +678,54 @@ KP_EXPORT_SYMBOL(unhook_syscalln);
 
 hook_err_t hook_compat_syscalln(int nr, int narg, void *before, void *after, void *udata)
 {
-    if (syscall_hook_global) return syscall_hook_add(nr, 1, before, after, udata, 0, 0);
     if (compat_sys_call_table) return fp_wrap_syscalln(nr, narg, 1, before, after, udata);
     return inline_wrap_syscalln(nr, narg, 1, before, after, udata);
 }
 KP_EXPORT_SYMBOL(hook_compat_syscalln);
 
-/* Like hook_syscalln but the callback may set skip_origin to suppress the real
- * syscall. Honoured only when the dispatcher is hooked at invoke_syscall; if it
- * is hooked at el0_svc_common (or not at all) this falls back to the per-syscall
- * mechanism, which implements skip_origin at handler granularity. */
-hook_err_t hook_syscalln_override(int nr, int narg, void *before, void *after, void *udata)
-{
-    /* bypass_gate: the magic supercall authenticates with its own key, so it must
-     * still be dispatched for a uid that is not on the su allow list. */
-    if (syscall_hook_global && syscall_hook_handler_granular)
-        return syscall_hook_add(nr, 0, before, after, udata, 1, 1);
-    if (sys_call_table) return fp_wrap_syscalln(nr, narg, 0, before, after, udata);
-    return inline_wrap_syscalln(nr, narg, 0, before, after, udata);
-}
-KP_EXPORT_SYMBOL(hook_syscalln_override);
-
 void unhook_compat_syscalln(int nr, void *before, void *after)
 {
-    if (syscall_hook_global) return syscall_hook_remove(nr, 1, before, after);
     if (compat_sys_call_table) return fp_unwrap_syscalln(nr, 1, before, after);
     return inline_unwrap_syscalln(nr, 1, before, after);
 }
 KP_EXPORT_SYMBOL(unhook_compat_syscalln);
 
-/* Original per-syscall mechanism, kept for callbacks that need skip_origin
- * (the magic supercall) and as the fallback when el0_svc_common is unavailable. */
-hook_err_t hook_syscalln_legacy(int nr, int narg, void *before, void *after, void *udata)
+/* Register a uid-gated syscall hook on the single global dispatcher when
+ * active, falling back to the per-syscall mechanism otherwise. Honours
+ * skip_origin only when invoke_syscall granularity is active. */
+hook_err_t hook_syscalln_gated(int nr, int narg, void *before, void *after, void *udata)
 {
+    if (syscall_hook_global)
+        return syscall_hook_add(nr, 0, before, after, udata, syscall_hook_handler_granular ? 1 : 0, 0);
     if (sys_call_table) return fp_wrap_syscalln(nr, narg, 0, before, after, udata);
     return inline_wrap_syscalln(nr, narg, 0, before, after, udata);
 }
-KP_EXPORT_SYMBOL(hook_syscalln_legacy);
+KP_EXPORT_SYMBOL(hook_syscalln_gated);
+
+void unhook_syscalln_gated(int nr, void *before, void *after)
+{
+    if (syscall_hook_global) return syscall_hook_remove(nr, 0, before, after);
+    if (sys_call_table) return fp_unwrap_syscalln(nr, 0, before, after);
+    return inline_unwrap_syscalln(nr, 0, before, after);
+}
+KP_EXPORT_SYMBOL(unhook_syscalln_gated);
+
+hook_err_t hook_compat_syscalln_gated(int nr, int narg, void *before, void *after, void *udata)
+{
+    if (syscall_hook_global)
+        return syscall_hook_add(nr, 1, before, after, udata, syscall_hook_handler_granular ? 1 : 0, 0);
+    if (compat_sys_call_table) return fp_wrap_syscalln(nr, narg, 1, before, after, udata);
+    return inline_wrap_syscalln(nr, narg, 1, before, after, udata);
+}
+KP_EXPORT_SYMBOL(hook_compat_syscalln_gated);
+
+void unhook_compat_syscalln_gated(int nr, void *before, void *after)
+{
+    if (syscall_hook_global) return syscall_hook_remove(nr, 1, before, after);
+    if (compat_sys_call_table) return fp_unwrap_syscalln(nr, 1, before, after);
+    return inline_unwrap_syscalln(nr, 1, before, after);
+}
+KP_EXPORT_SYMBOL(unhook_compat_syscalln_gated);
 
 void syscall_init()
 {

@@ -73,19 +73,19 @@ hook_err_t hook_compat_syscalln(int nr, int narg, void *before, void *after, voi
 void unhook_compat_syscalln(int nr, void *before, void *after);
 ```
 
-自动为当前内核选择最合适的 hook 方式。
+自动为当前内核选择最合适的逐 syscall hook 方式（`fp_hook_syscalln` / `inline_hook_syscalln`），完整保留 `skip_origin` 支持且不受 uid gate 过滤。
 
-在有 syscall wrapper 的内核上，`hook_syscalln` 会优先在 `invoke_syscall`（native
-与 compat32 所有 syscall 都会经过，位置在 `syscall_trace_enter` 之后、
-`syscall_trace_exit` 之前）上安装一个 inline hook，由它统一分发所有注册项。这样
-既不修改 syscall 表，所有 syscall 也走同一段 trampoline，开销一致，没有逐 syscall
-的时序特征。若 `invoke_syscall` 不是符号（被内联等情况），回退到 hook
-`el0_svc_common`，再不行才回退到逐 syscall 的 `fp_hook_syscalln` /
-`inline_hook_syscalln` 机制。
+对于只需对全局门控放行的 uid（`syscall_hook_set_gate`）生效、且希望隐藏逐 syscall 时序特征或避免修改 `sys_call_table` 的 hook，可使用门控分发版本：
 
-`syscall_hook_global_enabled()` 可查询全局 hook 是否生效。`hook_syscalln_override`
-与 `hook_syscalln` 类似，但允许回调设置 `skip_origin`：当 hook 落在 `invoke_syscall`
-上时生效，否则回退到逐 syscall 机制。
+```c
+hook_err_t hook_syscalln_gated(int nr, int narg, void *before, void *after, void *udata);
+void unhook_syscalln_gated(int nr, void *before, void *after);
+
+hook_err_t hook_compat_syscalln_gated(int nr, int narg, void *before, void *after, void *udata);
+void unhook_compat_syscalln_gated(int nr, void *before, void *after);
+```
+
+在带 syscall wrapper 的内核上，`hook_syscalln_gated` 会通过 `invoke_syscall`（或回退到 `el0_svc_common`）上的单个全局 inline hook 统一分发，所有 syscall 共享同一段 trampoline；若全局分发器未启用，会自动回退到逐 syscall 的 `fp_hook_syscalln` / `inline_hook_syscalln` 机制。`syscall_hook_global_enabled()` 可查询全局分发器是否生效，`syscall_hook_dispatch_can_skip()` 可查询当前 `hook_syscalln_gated` 是否支持 `skip_origin`（仅当 hook 在 `invoke_syscall` 粒度时支持）。
 
 ## 回调签名
 
@@ -191,12 +191,7 @@ void before_openat(hook_fargs4_t *args, void *udata)
 }
 ```
 
-> 需要短路 syscall 的回调请用 `hook_syscalln_override` 注册，而不是
-> `hook_syscalln`。只有当全局分发器落在 `invoke_syscall`（handler 粒度）时才会
-> 响应 `skip_origin`：此时只跳过真正的 syscall，`el0_svc_common` 的进入/退出处理
-> 照常执行。如果分发器只能挂在 `el0_svc_common`，或未生效，
-> `hook_syscalln_override` 会回退到同样支持 `skip_origin` 的逐 syscall 机制。
-> `hook_syscalln` 本身不响应 `skip_origin`。
+> `hook_syscalln`、`fp_hook_syscalln` 与 `inline_hook_syscalln` 均支持 `skip_origin`；`hook_syscalln_gated` 仅在 `syscall_hook_dispatch_can_skip()` 非零时响应 `skip_origin`。
 
 ## 注意事项
 
