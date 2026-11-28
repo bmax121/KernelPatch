@@ -771,6 +771,9 @@ struct apk_outer_ctx_int {
     int name_count;
     int max_names;
     int name_len;
+    int skip;
+    int seen;
+    int has_more;
 };
 
 /*
@@ -869,11 +872,22 @@ static int apk_outer_actor_int(struct dir_context_int *dctx,
     }
 
     if (namelen >= 2 && name[0] == '~' && name[1] == '~') {
-        if (ctx->name_count < ctx->max_names && namelen < ctx->name_len) {
+        if (namelen >= ctx->name_len) return 0;
+        if (ctx->seen < ctx->skip) {
+            ctx->seen++;
+            return 0;
+        }
+        if (ctx->name_count < ctx->max_names) {
             char *slot = ctx->names + ctx->name_count * ctx->name_len;
             memcpy(slot, name, namelen);
             slot[namelen] = '\0';
             ctx->name_count++;
+            ctx->seen++;
+        } else {
+            /* Batch full; pause scan here so Phase 2 can inspect this batch
+             * without holding the dir lock, then resume from the next entry. */
+            ctx->has_more = 1;
+            return 1;
         }
     }
     return 0;
@@ -932,7 +946,7 @@ static int find_trusted_manager_apk_path(char *apk_path,
         if (!outer_int->inner_path) { rc = -ENOMEM; goto out_free; }
         outer_int->inner_path_len = 256;
 
-        outer_int->name_len = 64;
+        outer_int->name_len = 128;
         outer_int->max_names = 256;
         outer_int->names = vmalloc((size_t)outer_int->max_names * outer_int->name_len);
         if (!outer_int->names) { rc = -ENOMEM; goto out_free; }
@@ -983,56 +997,62 @@ static int find_trusted_manager_apk_path(char *apk_path,
             goto out;
         }
     } else {
-        /* Old kernels (<= 4.x): two-phase scan.  Phase 1 iterates /data/app
-         * ONCE, collecting "~~" subdir names.  No file opens during iteration:
-         * the outer iterate holds the directory inode lock and opening a child
-         * re-takes it (self-deadlock, seen as a boot hang).  The flat layout is
-         * matched inline (no open needed). */
-        outer_int->dctx.actor = apk_outer_actor_int;
-        outer_int->dctx.pos = 0;
-        outer_int->result = apk_path;
-        outer_int->result_len = apk_path_len;
-        outer_int->package = pkg_buf;
+        /* Old kernels (<= 5.15): paginated two-phase scan.  Each pass collects
+         * up to max_names "~~" subdirs with NO file opens inside iterate_dir
+         * (avoiding directory inode lock self-deadlock on 4.x/5.x), then checks
+         * them in Phase 2 and rewinds to scan subsequent batches if >256 apps
+         * are installed. */
+        while (1) {
+            outer_int->dctx.actor = apk_outer_actor_int;
+            outer_int->dctx.pos = 0;
+            outer_int->result = apk_path;
+            outer_int->result_len = apk_path_len;
+            outer_int->package = pkg_buf;
+            outer_int->name_count = 0;
+            outer_int->seen = 0;
+            outer_int->has_more = 0;
 
-        iterate_dir_int(app_dir, &outer_int->dctx);
-    }
+            iterate_dir_int(app_dir, &outer_int->dctx);
 
-    if (outer_int && outer_int->found) {
-        log_boot("apk found: %s\n", apk_path);
-        rc = 0;
-        goto out;
-    }
-
-    /* Phase 2 (old kernels only): descend into each collected "~~" dir now
-     * that the outer iterate has released the lock. */
-    if (outer_int) {
-        for (int i = 0; i < outer_int->name_count && !outer_int->found; i++) {
-            struct apk_inner_ctx_int inner = { 0 };
-            char *slot = outer_int->names + i * outer_int->name_len;
-            int plen = snprintf(outer_int->inner_path, outer_int->inner_path_len, "/data/app/%s/", slot);
-            if (plen <= 0 || plen >= (int)outer_int->inner_path_len) continue;
-            inner_dir = filp_open(outer_int->inner_path, O_RDONLY | O_NOFOLLOW, 0);
-            if (IS_ERR(inner_dir))
-                continue;
-            inner.dctx.actor = apk_inner_actor_int;
-            inner.dctx.pos = 0;
-            inner.outer_dir = outer_int->inner_path;
-            inner.result = apk_path;
-            inner.result_len = apk_path_len;
-            inner.package = pkg_buf;
-            iterate_dir_int(inner_dir, &inner.dctx);
-            filp_close(inner_dir, 0);
-            if (inner.found) {
-                outer_int->found = 1;
+            if (outer_int->found) {
                 log_boot("apk found: %s\n", apk_path);
                 rc = 0;
+                goto out;
             }
+
+            /* Phase 2 (old kernels only): descend into this batch's "~~" dirs
+             * now that the outer iterate has released the lock. */
+            for (int i = 0; i < outer_int->name_count; i++) {
+                struct apk_inner_ctx_int inner = { 0 };
+                char *slot = outer_int->names + i * outer_int->name_len;
+                int plen = snprintf(outer_int->inner_path, outer_int->inner_path_len, "/data/app/%s/", slot);
+                if (plen <= 0 || plen >= (int)outer_int->inner_path_len) continue;
+                inner_dir = filp_open(outer_int->inner_path, O_RDONLY | O_NOFOLLOW, 0);
+                if (IS_ERR(inner_dir))
+                    continue;
+                inner.dctx.actor = apk_inner_actor_int;
+                inner.dctx.pos = 0;
+                inner.outer_dir = outer_int->inner_path;
+                inner.result = apk_path;
+                inner.result_len = apk_path_len;
+                inner.package = pkg_buf;
+                iterate_dir_int(inner_dir, &inner.dctx);
+                filp_close(inner_dir, 0);
+                if (inner.found) {
+                    log_boot("apk found: %s\n", apk_path);
+                    rc = 0;
+                    goto out;
+                }
+            }
+
+            if (!outer_int->has_more || outer_int->name_count <= 0) break;
+
+            outer_int->skip += outer_int->name_count;
+            vfs_llseek(app_dir, 0, SEEK_SET);
         }
     }
 
-    if (!((outer && outer->found) || (outer_int && outer_int->found))) {
-        log_boot("apk not found: %s\n", pkg_buf);
-    }
+    log_boot("apk not found: %s\n", pkg_buf);
 
 out:
     filp_close(app_dir, 0);
