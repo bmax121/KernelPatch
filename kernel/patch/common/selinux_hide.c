@@ -56,21 +56,8 @@ extern int android_is_safe_mode;
 
 #define KP_O_RDONLY 0
 #define KP_PAGE_SIZE 4096
-#define KP_TRANSACTION_ARGRESP 8
-static size_t kp_transaction_limit(void)
-{
-    return (page_size > 0 ? (size_t)page_size : (size_t)KP_PAGE_SIZE) - KP_TRANSACTION_ARGRESP;
-}
 #define KP_GFP_KERNEL 0xcc0u /* __GFP_RECLAIM | __GFP_IO | __GFP_FS */
 
-/* SELinux class / permission constants, matching
- * security/selinux/include/classmap.h (class numbers are 1-based indices). */
-#define KP_SECCLASS_SECURITY 1
-#define KP_SECCLASS_PROCESS 2
-#define KP_SECINITSID_SECURITY 2 /* initial SIDs: kernel=1, security=2 */
-#define KP_SECURITY__COMPUTE_AV (1U << 0)
-#define KP_SECURITY__CHECK_CONTEXT (1U << 3)
-#define KP_PROCESS__SETCURRENT (1U << 24)
 #define SEL_WRITE_OP_CONTEXT 5
 #define SEL_WRITE_OP_ACCESS 6
 /* struct selinux_kernel_status (20 bytes) */
@@ -82,9 +69,6 @@ static size_t kp_transaction_limit(void)
 static bool selinux_hide_enabled;
 static bool selinux_hide_approved; /* /data/adb/ap/selinux_hide seen at "before" */
 
-typedef void (*security_cred_getsecid_fn)(const struct cred *c, u32 *secid);
-static security_cred_getsecid_fn kp_security_cred_getsecid;
-
 typedef int (*remap_pfn_range_fn)(struct vm_area_struct *vma, unsigned long addr, unsigned long pfn,
                                   unsigned long size, unsigned long prot);
 static remap_pfn_range_fn kp_remap_pfn_range;
@@ -92,21 +76,23 @@ static remap_pfn_range_fn kp_remap_pfn_range;
 typedef ssize_t (*sel_write_op_fn)(struct file *file, char *buf, size_t size);
 typedef int (*sel_mmap_status_fn)(struct file *, struct vm_area_struct *);
 typedef ssize_t (*sel_read_status_fn)(struct file *, char __user *, size_t, loff_t *);
-typedef int (*selinux_setprocattr_fn)(const char *, void *, size_t);
-/* < 6.6 avc_has_perm ABI takes the global selinux_state as the first argument. */
-typedef int (*avc_has_perm_compat_fn)(void *state, u32 ssid, u32 tsid, u16 tclass, u32 requested, void *auditdata);
+typedef int (*selinux_setprocattr_3_fn)(const char *, void *, size_t);
+typedef int (*selinux_setprocattr_4_fn)(void *, const char *, void *, size_t);
 
 static unsigned long sel_write_context_addr;
 static unsigned long sel_write_access_addr;
 static unsigned long sel_read_handle_status_addr;
 static unsigned long sel_mmap_handle_status_addr;
+static unsigned long sel_read_sidtab_hash_stats_addr;
 static unsigned long selinux_setprocattr_addr;
 
 static sel_write_op_fn orig_context_write;
 static sel_write_op_fn orig_access_write;
-static selinux_setprocattr_fn orig_setprocattr;
+static selinux_setprocattr_3_fn orig_setprocattr_3;
+static selinux_setprocattr_4_fn orig_setprocattr_4;
 static sel_read_status_fn orig_sel_read_handle_status;
 static sel_mmap_status_fn orig_sel_mmap_handle_status;
+static sel_read_status_fn orig_sel_read_sidtab_hash_stats;
 
 static unsigned char fake_status_bytes[KP_SELINUX_STATUS_SIZE];
 static void *fake_status_vaddr; /* vmalloc'd page mapped for uid >= 10000 */
@@ -118,6 +104,7 @@ static bool g_hooked_context;
 static bool g_hooked_access;
 static bool g_hooked_status_read;
 static bool g_hooked_status_mmap;
+static bool g_hooked_sidtab_stats;
 
 static bool g_eval_busy_warned;
 static bool g_setprocattr_busy_warned;
@@ -188,7 +175,7 @@ static void put_u32_le(unsigned char *dst, u32 value)
 static void fill_fake_status_bytes(void)
 {
     u32 seq = selinux_sepolicy_clean_seq();
-    u32 pload = 0;
+    u32 pload = selinux_sepolicy_clean_policyload();
 
     lib_memset(fake_status_bytes, 0, sizeof(fake_status_bytes));
     put_u32_le(fake_status_bytes + 0, KP_SELINUX_KERNEL_STATUS_VERSION);
@@ -295,74 +282,6 @@ static bool kp_pgprot_plausible(unsigned long prot)
            (prot >> 55) == 0;
 }
 
-/* ---- permission / sid helpers (KernelSU my_write_* parity) ---- */
-
-static avc_has_perm_compat_fn kp_avc_has_perm_compat;
-
-static u32 kp_current_sid(void)
-{
-    struct cred *cred = *(struct cred **)((uintptr_t)current + task_struct_offset.cred_offset);
-    u32 sid = 0;
-    if (!kp_security_cred_getsecid || !cred) return 0;
-    kp_security_cred_getsecid(cred, &sid);
-    return sid;
-}
-
-/* avc_has_perm(current_sid, tsid, tclass, requested).  0 = granted (or the
- * check is unavailable, which matches stock behaviour for untrusted_app). */
-static int kp_avc_check(u32 tsid, u16 tclass, u32 requested)
-{
-    u32 mysid = kp_current_sid();
-    if (!mysid) return 0;
-    if (selinux_hide_is_without_sepolicy_state_version()) {
-        if (!kfunc(avc_has_perm)) return 0;
-        return kfunc(avc_has_perm)(mysid, tsid, tclass, requested, NULL);
-    }
-    if (!kp_avc_has_perm_compat)
-        kp_avc_has_perm_compat = (avc_has_perm_compat_fn)lookup_name_with_suffix("avc_has_perm");
-    if (!kp_avc_has_perm_compat || !kp_selinux_state_addr) return 0;
-    return kp_avc_has_perm_compat((void *)kp_selinux_state_addr, mysid, tsid, tclass, requested, NULL);
-}
-
-int security_context_to_sid_fn(const char *context, int len, u32 *sid, gfp_t gfp);
-
-/*
- * Resolve an app-supplied context: the clean snapshot decides whether it is
- * known, and the live policy is consulted only for a context the snapshot
- * accepted.
- *
- * The live lookup reproduces a stock query's registration side effect: selinuxfs
- * resolves a context in the live policy, which inserts it into the live SID
- * table.  That is what keeps a SID handed out by the snapshot resolvable
- * through the live policy -- KernelSU a810677b, "fix sidtab detection" -- and
- * the table's size is readable by anyone through
- * /sys/fs/selinux/ss/sidtab_hash_stats, so the registration is observable.
- *
- * It must NOT run for a context the snapshot rejects: the live policy is where
- * a root manager's extra domains live, so resolving a hidden name
- * (u:r:su:s0, u:r:ksu:s0, ...) there would register it while the answer says
- * "unknown".  An app watching that counter would see the live table grow on a
- * rejected query, which no clean device does, and could enumerate the hidden
- * policy with a wordlist.  Confining the lookup to the accepted path also keeps
- * a rejected name exactly as expensive as the snapshot's own failed parse,
- * whether or not the live policy knows it, so the rejected inputs cannot be
- * told apart by cost either.
- *
- * Returns the snapshot's verdict: 0 = the context is answered from the snapshot
- * and *sid is its SID.
- */
-static int kp_context_to_sid_clean(const char *scontext, u32 scontext_len, u32 *sid)
-{
-    u32 live_sid = SECSID_NULL;
-    int rc;
-
-    *sid = SECSID_NULL;
-    rc = selinux_sepolicy_context_to_sid(scontext, scontext_len, sid, KP_GFP_KERNEL);
-    if (!rc)
-        (void)security_context_to_sid_fn(scontext, scontext_len, &live_sid, KP_GFP_KERNEL);
-    return rc;
-}
-
 static ssize_t kp_patch_response_seqno(char *buf, ssize_t ret, u32 new_seqno)
 {
     char *p = buf, *end = buf + ret, *tok_start;
@@ -416,93 +335,34 @@ static ssize_t kp_patch_response_seqno(char *buf, ssize_t ret, u32 new_seqno)
 
 /* ---- app-facing selinuxfs query surface ----
  *
- * selinuxfs exposes the context-resolving transaction nodes context/access/
- * create/relabel/user/member (world-readable and world-writable at the VFS
- * level: S_IRUGO|S_IWUGO) and validatetrans (world-writable).  Which of them an
- * app-side caller can actually use is decided by the permission each handler
- * checks *before* it parses the payload:
- *
- *   context  (check_context)   -- hooked below, answered from the snapshot
- *   access   (compute_av)      -- hooked below, answered from the snapshot
- *   create   (compute_create)  -- no hook needed: AOSP grants none of these to
- *   relabel  (compute_relabel)    an app-side domain.  app_zygote is the only
- *   user     (compute_user)       app-uid domain with SELinux query rights and
- *   member   (compute_member)     selinux_check_access() gives it exactly
- *   validatetrans (validate_trans) compute_av + check_context, while plain app
- *                                 domains are denied both outright
- *                                 (private/app.te: "SELinux is not an API for
- *                                 apps to use").  The kernel checks the
- *                                 permission before parsing, so every app-side
- *                                 call to those five is rejected with EACCES
- *                                 before any policy lookup -- there is nothing
- *                                 to intercept there.
- *
- * setprocattr ("current") and the status page are hooked further down. */
+ * Every query enters the stock kernel handler directly (orig_context_write,
+ * orig_access_write, orig_setprocattr) inside a per-task clean_eval window, so:
+ *   - Permission checks (avc_has_perm, slow_avc_audit) run on the exact stock
+ *     path with zero early return in the interception layer.
+ *   - On >= 5.5 (KP_SELINUX_NEW_VERSION), security_context_to_sid[_core],
+ *     security_sid_to_context[_core], and security_compute_av_user redirect 1x
+ *     to the clean policy snapshot while clean_eval is active (no 2x/4x lookup
+ *     overhead); on <= 5.4, the underlying ss/ helpers receive the clean
+ *     policydb inside the same clean_eval window.
+ *   - Newly registered clean SIDs are lazily flushed to live_sidtab when
+ *     /sys/fs/selinux/ss/sidtab_hash_stats is read. */
 
-static ssize_t my_write_context_new(struct file *file, char *buf, size_t size)
-{
-
-    uid_t uid = current_uid();
-    char *canon = NULL;
-    u32 sid, len;
-    ssize_t length;
-
-    /* Before the permission check on purpose: the log is what makes detector
-     * probes visible, and its cost depends only on the payload length, so two
-     * equal-length writes cannot be told apart through it. */
-    kp_qlog("context_write", uid, buf, size);
-
-    if (likely(uid < 10000)) {
-        length = orig_context_write(file, buf, size);
-        if (length > 0) kp_qlog("context_answer", uid, buf, (size_t)length);
-        else kp_qlog("context_answer_failed", uid, buf, 0);
-        return length;
-    }
-
-    /* KernelSU my_write_context: answer entirely from the clean snapshot.
-     * The stock handler is never run for apps, so the live (patched) sidtab
-     * can never leak into the canonical answer -- no symbol-redirect scope,
-     * no silent fallback to the live policy. */
-    length = kp_avc_check(KP_SECINITSID_SECURITY, KP_SECCLASS_SECURITY, KP_SECURITY__CHECK_CONTEXT);
-    if (length) return length;
-
-    length = kp_context_to_sid_clean(buf, size, &sid);
-    if (length) {
-        return length;
-    }
-
-    length = selinux_sepolicy_sid_to_context(sid, &canon, &len);
-    if (length) return length;
-
-    if ((size_t)len > kp_transaction_limit()) {
-        length = -ERANGE;
-        goto out;
-    }
-
-    lib_memcpy(buf, canon, len);
-    length = (ssize_t)len;
-out:
-    if (canon) kp_kernel_str_free(canon);
-    return length;
-}
 static ssize_t my_write_context(struct file *file, char *buf, size_t size)
 {
-    if (selinux_hide_is_new_version()) return my_write_context_new(file, buf, size);
     uid_t uid = current_uid();
     ssize_t ret;
 
-    kp_qlog("context_write", uid, buf, size);
-
     if (likely(uid < 10000)) {
         ret = orig_context_write(file, buf, size);
-        if (ret > 0){ 
-            kp_qlog("context_answer", uid, buf, (size_t)ret);
-        }else{
-            kp_qlog("context_answer_failed", uid, buf, 0);
+        if (unlikely(selinux_hide_query_log != KP_QLOG_OFF)) {
+            kp_qlog("context_write", uid, buf, size);
+            if (ret > 0) kp_qlog("context_answer", uid, buf, (size_t)ret);
+            else kp_qlog("context_answer_failed", uid, buf, 0);
         }
         return ret;
     }
-    if (selinux_sepolicy_clean_eval_enter() == 0) {
+
+    if (selinux_sepolicy_clean_eval_enter(KP_CLEAN_EVAL_QUERY) == 0) {
         ret = orig_context_write(file, buf, size);
         selinux_sepolicy_clean_eval_leave();
     } else {
@@ -512,91 +372,31 @@ static ssize_t my_write_context(struct file *file, char *buf, size_t size)
         }
         return -EAGAIN;
     }
-    if (ret > 0) kp_qlog("context_answer", uid, buf, (size_t)ret);
+
+    if (unlikely(selinux_hide_query_log != KP_QLOG_OFF)) {
+        kp_qlog("context_write", uid, buf, size);
+        if (ret > 0) kp_qlog("context_answer", uid, buf, (size_t)ret);
+        else kp_qlog("context_answer_failed", uid, buf, 0);
+    }
     return ret;
-
 }
 
-#define KP_SEL_RESPONSE_RESERVE 64
-
-static ssize_t kp_sel_reply(char *buf, const char *text)
-{
-    size_t limit = kp_transaction_limit() - KP_SEL_RESPONSE_RESERVE;
-    size_t n = lib_strlen(text);
-
-    if (n >= limit) n = limit - 1;
-    lib_memcpy(buf, text, n);
-    buf[n] = 0;
-    return (ssize_t)n;
-}
-
-static ssize_t my_write_access_new(struct file *file, char *buf, size_t size)
-{
-    uid_t uid = current_uid();
-    char scon[256], tcon[256];
-    struct av_decision avd;
-    u32 ssid, tsid, sconlen, tconlen;
-    u16 tclass = 0;
-    ssize_t length;
-
-    kp_qlog("access_write", uid, buf, size);
-
-    if (likely(uid < 10000)) {
-        length = orig_access_write(file, buf, size);
-        if (length > 0) kp_qlog("access_answer", uid, buf, (size_t)length);
-        else kp_qlog("access_answer_failed", uid, buf, 0);
-        return length;
-    }
-
-    length = kp_avc_check(KP_SECINITSID_SECURITY, KP_SECCLASS_SECURITY, KP_SECURITY__COMPUTE_AV);
-    if (length) return length;
-
-    if (sscanf(buf, "%255s %255s %hu", scon, tcon, &tclass) != 3) return -EINVAL;
-
-    sconlen = lib_strlen(scon);
-    tconlen = lib_strlen(tcon);
-
-    /* Both contexts must be in the snapshot: a context only the live policy has
-     * (the manager's su domain) is not part of the answer a clean device would
-     * give.  Each accepted context is registered in the live policy as well,
-     * exactly like the stock handler's own conversions do; a rejected one is
-     * not, see kp_context_to_sid_clean. */
-    length = kp_context_to_sid_clean(scon, sconlen, &ssid);
-    if (length) return length;
-
-    length = kp_context_to_sid_clean(tcon, tconlen, &tsid);
-    if (length) return length;
-
-    lib_memset(&avd, 0, sizeof(avd));
-    avd.auditdeny = 0xffffffff;
-    selinux_sepolicy_compute_av_user(ssid, tsid, tclass, &avd);
-    avd.seqno = KP_AVD_CLEAN_SEQNO;
-
-    {
-        char out[96];
-        snprintf(out, sizeof(out), "%x %x %x %x %u %x",
-                 avd.allowed, 0xffffffff, avd.auditallow, avd.auditdeny,
-                 avd.seqno, avd.flags);
-        return kp_sel_reply(buf, out);
-    }
-}
 static ssize_t my_write_access(struct file *file, char *buf, size_t size)
 {
-    if (selinux_hide_is_new_version()) return my_write_access_new(file, buf, size);
-
     ssize_t ret;
     uid_t uid = current_uid();
 
-    kp_qlog("access_write", uid, buf, size);
-
     if (likely(uid < 10000)) {
         ret = orig_access_write(file, buf, size);
-        if (ret > 0) kp_qlog("access_answer", uid, buf, (size_t)ret);
-        else kp_qlog("access_answer_failed", uid, buf, 0);
+        if (unlikely(selinux_hide_query_log != KP_QLOG_OFF)) {
+            kp_qlog("access_write", uid, buf, size);
+            if (ret > 0) kp_qlog("access_answer", uid, buf, (size_t)ret);
+            else kp_qlog("access_answer_failed", uid, buf, 0);
+        }
         return ret;
     }
 
-    if (selinux_sepolicy_clean_eval_enter() == 0) {
+    if (selinux_sepolicy_clean_eval_enter(KP_CLEAN_EVAL_QUERY) == 0) {
         ret = orig_access_write(file, buf, size);
         selinux_sepolicy_clean_eval_leave();
     } else {
@@ -607,109 +407,78 @@ static ssize_t my_write_access(struct file *file, char *buf, size_t size)
         return -EAGAIN;
     }
 
-    if (ret > 0)
+    if (!selinux_hide_is_new_version() && ret > 0)
         ret = kp_patch_response_seqno(buf, ret, KP_AVD_CLEAN_SEQNO);
 
-    if (ret > 0)
-        kp_qlog("access_answer", uid, buf, (size_t)ret);
-
+    if (unlikely(selinux_hide_query_log != KP_QLOG_OFF)) {
+        kp_qlog("access_write", uid, buf, size);
+        if (ret > 0) kp_qlog("access_answer", uid, buf, (size_t)ret);
+        else kp_qlog("access_answer_failed", uid, buf, 0);
+    }
     return ret;
 }
 
 /* ---- setprocattr handler ---- */
 
-static bool g_setprocattr_infra_warned;
-
-static int my_setprocattr_new(const char *name, void *value, size_t size)
+static int my_setprocattr_3(const char *name, void *value, size_t size)
 {
     uid_t uid = current_uid();
-    u32 mysid, sid;
-    char *str = value;
-    char vbuf[96];
-    int error;
+    int rc;
 
-    /* KernelSU my_setprocattr: apps may only transition to contexts that the
-     * CLEAN policy knows; a root-manager context is rejected here, before the
-     * stock handler ever consults the patched live policy. */
-    if (uid < 10000 || lib_strcmp(name, "current")) goto call_orig;
+    if (likely(uid < 10000) || !name || lib_strcmp(name, "current"))
+        return orig_setprocattr_3(name, value, size);
 
-    /* Stock sequence: the self permission check runs before the context is
-     * parsed, and nothing may touch the payload before it.  A denied write has
-     * to cost exactly what it costs on stock whether the payload is a valid
-     * context or a same-length string that is not; parsing first made a valid
-     * context measurably slower than an invalid one (one extra parse ahead of
-     * the same denial), which KernelSU a85dcbcf had to fix. */
-    mysid = kp_current_sid();
-    error = kp_avc_check(mysid, KP_SECCLASS_PROCESS, KP_PROCESS__SETCURRENT);
+    if (selinux_sepolicy_clean_eval_enter(KP_CLEAN_EVAL_SETPROCATTR) == 0) {
+        rc = orig_setprocattr_3(name, value, size);
+        selinux_sepolicy_clean_eval_leave();
+    } else {
+        if (!g_setprocattr_busy_warned) {
+            g_setprocattr_busy_warned = true;
+            logkfw("selinux_hide: setprocattr: redirect slots busy, using the stock path\n");
+        }
+        rc = orig_setprocattr_3(name, value, size);
+    }
 
-    if (selinux_hide_query_log != KP_QLOG_OFF) {
-        /* After the permission decision, so nothing input-dependent precedes
-         * it, and denied writes stay visible: a detector's attr/current probe
-         * shows up here as a denied write of a full application context. */
+    if (unlikely(selinux_hide_query_log != KP_QLOG_OFF)) {
+        char vbuf[96];
         kp_qlog_str(vbuf, value, size, sizeof(vbuf) - 1);
-        logkfi("query setprocattr uid=%u name=%s value=%s%s\n", (unsigned int)uid,
-               name ? name : "(null)", vbuf, error ? " (denied)" : "");
+        logkfi("query setprocattr uid=%u name=%s value=%s rc=%d\n", (unsigned int)uid, name, vbuf, rc);
     }
-    if (error) return error;
-
-    if (size && str[0] && str[0] != '\n') {
-        if (str[size - 1] == '\n') {
-            str[size - 1] = 0;
-            size--;
-        }
-        /* The snapshot has to know the context -- that is what rejects a
-         * manager context, and here it is the whole decision.  The SID is not
-         * used because the stock handler performs the transition: it resolves
-         * the context in the live policy itself (registering it there once, as
-         * any stock query would) and applies the bounded-transition /
-         * DYNTRANSITION / ptrace checks with its own audit trail.  Leaving the
-         * live policy out of this path also keeps it free of side effects a
-         * clean device would not have: for a denied app the stock handler stops
-         * at its own permission check before resolving anything. */
-        error = selinux_sepolicy_context_to_sid(value, size, &sid, KP_GFP_KERNEL);
-        if (error == -ENOSYS || error == -EOPNOTSUPP) {
-            if (!g_setprocattr_infra_warned) {
-                g_setprocattr_infra_warned = true;
-                logkfw("selinux_hide: snapshot unavailable (%d), app context transitions fall "
-                       "back to the stock path\n",
-                       error);
-            }
-            goto call_orig;
-        }
-        if (error) return error;
-    }
-
-call_orig:
-    return orig_setprocattr(name, value, size);
+    return rc;
 }
 
-static int my_setprocattr(const char *name, void *value, size_t size)
+static int my_setprocattr_4(void *p, const char *name, void *value, size_t size)
 {
-    if (selinux_hide_is_new_version()) return my_setprocattr_new(name, value, size);
     uid_t uid = current_uid();
-    char vbuf[96];
+    int rc;
 
-    if (selinux_hide_query_log != KP_QLOG_OFF) {
-        kp_qlog_str(vbuf, value, size, sizeof(vbuf) - 1);
-        logkfi("query setprocattr uid=%u name=%s value=%s\n", (unsigned int)uid,
-               name ? name : "(null)", vbuf);
-    }
-    if (likely(uid < 10000)) goto call_orig;
-    if (lib_strcmp(name, "current")) goto call_orig;
-    if (!kfunc(avc_has_perm) || !selinux_has_selinux_state()) goto call_orig;
-    if (selinux_sepolicy_clean_eval_enter() == 0) {
-        int rc = orig_setprocattr(name, value, size);
+    if (likely(uid < 10000) || !name || lib_strcmp(name, "current"))
+        return orig_setprocattr_4(p, name, value, size);
+
+    if (selinux_sepolicy_clean_eval_enter(KP_CLEAN_EVAL_SETPROCATTR) == 0) {
+        rc = orig_setprocattr_4(p, name, value, size);
         selinux_sepolicy_clean_eval_leave();
-        return rc;
+    } else {
+        if (!g_setprocattr_busy_warned) {
+            g_setprocattr_busy_warned = true;
+            logkfw("selinux_hide: setprocattr: redirect slots busy, using the stock path\n");
+        }
+        rc = orig_setprocattr_4(p, name, value, size);
     }
-    if (!g_setprocattr_busy_warned) {
-        g_setprocattr_busy_warned = true;
-        logkfw("selinux_hide: setprocattr: redirect slots busy, using the stock path\n");
-    }
-    return orig_setprocattr(name, value, size);
 
-call_orig:
-    return orig_setprocattr(name, value, size);
+    if (unlikely(selinux_hide_query_log != KP_QLOG_OFF)) {
+        char vbuf[96];
+        kp_qlog_str(vbuf, value, size, sizeof(vbuf) - 1);
+        logkfi("query setprocattr uid=%u name=%s value=%s rc=%d\n", (unsigned int)uid, name, vbuf, rc);
+    }
+    return rc;
+}
+
+static ssize_t my_sel_read_sidtab_hash_stats(struct file *filp, char __user *buf, size_t count, loff_t *ppos)
+{
+    if (selinux_hide_enabled && (!ppos || *ppos == 0))
+        selinux_sepolicy_flush_sidtab_sync();
+    return orig_sel_read_sidtab_hash_stats(filp, buf, count, ppos);
 }
 /* ---- /sys/fs/selinux/status (read + mmap) ---- */
 
@@ -966,18 +735,21 @@ static void kp_uninstall_hooks(void)
     g_hooked_access = false;
     g_hooked_status_read = false;
     g_hooked_status_mmap = false;
+    g_hooked_sidtab_stats = false;
 
     orig_context_write = NULL;
     orig_access_write = NULL;
-    orig_setprocattr = NULL;
+    orig_setprocattr_3 = NULL;
+    orig_setprocattr_4 = NULL;
     orig_sel_read_handle_status = NULL;
     orig_sel_mmap_handle_status = NULL;
+    orig_sel_read_sidtab_hash_stats = NULL;
 }
 
 static int selinux_hide_install_hooks(void)
 {
     int rc;
-    unsigned long write_op, status_ops;
+    unsigned long write_op, status_ops, sidtab_ops;
     long llseek_idx;
     unsigned long read_idx, mmap_idx;
     uintptr_t slot;
@@ -987,30 +759,32 @@ static int selinux_hide_install_hooks(void)
 
     write_op = lookup_name_with_suffix("write_op");
     status_ops = lookup_name_with_suffix("sel_handle_status_ops");
+    sidtab_ops = lookup_name_with_suffix("sel_sidtab_hash_stats_ops");
     llseek_idx = kp_fops_find_handler(status_ops, lookup_name_with_suffix("generic_file_llseek"));
+    if (llseek_idx < 0 && sidtab_ops)
+        llseek_idx = kp_fops_find_handler(sidtab_ops, lookup_name_with_suffix("generic_file_llseek"));
     read_idx = kp_fops_read_index(llseek_idx);
     mmap_idx = kp_fops_mmap_index(llseek_idx);
     log_boot("selinux_hide: write_op=%llx status_ops=%llx idx(llseek=%ld read=%lu mmap=%lu) "
-             "ctx=%llx acc=%llx rd=%llx mmap=%llx\n",
+             "ctx=%llx acc=%llx rd=%llx mmap=%llx sidstats=%llx\n",
              write_op, status_ops, llseek_idx, read_idx, mmap_idx,
              sel_write_context_addr, sel_write_access_addr,
-             sel_read_handle_status_addr, sel_mmap_handle_status_addr);
+             sel_read_handle_status_addr, sel_mmap_handle_status_addr,
+             sel_read_sidtab_hash_stats_addr);
 
-    // https://android.googlesource.com/kernel/common/+/refs/heads/android13-5.10/security/selinux/selinuxfs.c?utm_source=chatgpt.com
-    // enum sel_inos 
     if (sel_write_context_addr) {
         rc = kp_install_hook(sel_write_context_addr, (void *)my_write_context, (void **)&orig_context_write,
                              "sel_write_context");
         log_boot("selinux_hide: installed hook for sel_write_context\n");
         if (rc) goto err;
         g_hooked_context = true;
-    }else{
+    } else {
         slot = kp_found_write_op_slot(write_op, SEL_WRITE_OP_CONTEXT, "sel_write_context");
         if (slot) {
-            kp_install_fp_slot(slot, (void *)my_write_context, (void **)&orig_context_write,"sel_write_context");
+            kp_install_fp_slot(slot, (void *)my_write_context, (void **)&orig_context_write, "sel_write_context");
             log_boot("selinux_hide: installed fp slot for sel_write_context\n");
             g_hooked_context = true;
-        }else{
+        } else {
             log_boot("selinux_hide: failed to find write_op slot for sel_write_context\n");
         }
     }
@@ -1021,38 +795,37 @@ static int selinux_hide_install_hooks(void)
         log_boot("selinux_hide: installed hook for sel_write_access\n");
         if (rc) goto err;
         g_hooked_access = true;
-    }else{
+    } else {
         slot = kp_found_write_op_slot(write_op, SEL_WRITE_OP_ACCESS, "sel_write_access");
         if (slot) {
-            kp_install_fp_slot(slot, (void *)my_write_access, (void **)&orig_access_write,"sel_write_access");
+            kp_install_fp_slot(slot, (void *)my_write_access, (void **)&orig_access_write, "sel_write_access");
             log_boot("selinux_hide: installed fp slot for sel_write_access\n");
             g_hooked_access = true;
-        }else{
+        } else {
             log_boot("selinux_hide: failed to find write_op slot for sel_write_access\n");
         }
     }
 
     /* setprocattr is reached through the LSM hook list (no data slot we can
-     * address), keep the inline hook. */
+     * address), keep the inline hook with the matching 3/4-arg ABI. */
     if (selinux_setprocattr_addr) {
-        rc = kp_install_hook(selinux_setprocattr_addr, (void *)my_setprocattr, (void **)&orig_setprocattr,
-                             "selinux_setprocattr");
+        if (kver >= VERSION(5, 10, 0))
+            rc = kp_install_hook(selinux_setprocattr_addr, (void *)my_setprocattr_3,
+                                 (void **)&orig_setprocattr_3, "selinux_setprocattr");
+        else
+            rc = kp_install_hook(selinux_setprocattr_addr, (void *)my_setprocattr_4,
+                                 (void **)&orig_setprocattr_4, "selinux_setprocattr");
         log_boot("selinux_hide: installed hook for selinux_setprocattr\n");
         if (rc) goto err;
     }
 
-    /* status read/mmap: data-pointer hooks in the status file_operations. */
-
-    // https://android.googlesource.com/kernel/common/%2B/d2f7eca60b29006285d57c7035539e33300e89e5/include/linux/fs.h
-    // struct file_operations {
-
-    if (sel_read_handle_status_addr){
+    if (sel_read_handle_status_addr) {
         rc = kp_install_hook(sel_read_handle_status_addr, (void *)my_sel_read_handle_status,
                              (void **)&orig_sel_read_handle_status, "sel_read_handle_status");
         log_boot("selinux_hide: installed hook for sel_read_handle_status\n");
         if (rc) goto err;
         g_hooked_status_read = true;
-    }else{
+    } else {
         if (!read_idx)
             logkfw("selinux_hide: status read slot: sel_handle_status_ops has no anchor for "
                    "generic_file_llseek (CFI jump table?), slot path skipped\n");
@@ -1066,16 +839,15 @@ static int selinux_hide_install_hooks(void)
         } else {
             log_boot("selinux_hide: failed to find fops slot for sel_read_handle_status\n");
         }
-
     }
-    if (sel_mmap_handle_status_addr){
+
+    if (sel_mmap_handle_status_addr) {
         rc = kp_install_hook(sel_mmap_handle_status_addr, (void *)my_sel_mmap_handle_status,
                              (void **)&orig_sel_mmap_handle_status, "sel_mmap_handle_status");
         log_boot("selinux_hide: installed hook for sel_mmap_handle_status\n");
         if (rc) goto err;
         g_hooked_status_mmap = true;
-    }else{
-        // int (*mmap) (struct file *, struct vm_area_struct *);
+    } else {
         if (!mmap_idx)
             logkfw("selinux_hide: status mmap slot: sel_handle_status_ops has no anchor for "
                    "generic_file_llseek (CFI jump table?), slot path skipped\n");
@@ -1090,6 +862,22 @@ static int selinux_hide_install_hooks(void)
             log_boot("selinux_hide: failed to find fops slot for sel_mmap_handle_status\n");
         }
     }
+
+    if (sel_read_sidtab_hash_stats_addr) {
+        rc = kp_install_hook(sel_read_sidtab_hash_stats_addr, (void *)my_sel_read_sidtab_hash_stats,
+                             (void **)&orig_sel_read_sidtab_hash_stats, "sel_read_sidtab_hash_stats");
+        if (rc) goto err;
+        g_hooked_sidtab_stats = true;
+    } else if (sidtab_ops && read_idx) {
+        slot = kp_find_fops_slot(sidtab_ops, read_idx, "sel_read_sidtab_hash_stats");
+        if (slot) {
+            rc = kp_install_fp_slot(slot, (void *)my_sel_read_sidtab_hash_stats,
+                                    (void **)&orig_sel_read_sidtab_hash_stats, "sel_read_sidtab_hash_stats");
+            if (rc) goto err;
+            g_hooked_sidtab_stats = true;
+        }
+    }
+
     if (!g_hooked_context || !g_hooked_access) {
         logkfw("selinux_hide: transaction hooks unavailable (context=%d access=%d), not enabling\n",
                g_hooked_context, g_hooked_access);
@@ -1102,9 +890,10 @@ static int selinux_hide_install_hooks(void)
         rc = -ENOENT;
         goto err;
     }
-    logkfi("selinux_hide: hooks ready (context=%d access=%d status_read=%d status_mmap=%d setprocattr=%d)\n",
+    logkfi("selinux_hide: hooks ready (context=%d access=%d status_read=%d status_mmap=%d "
+           "sidtab_stats=%d setprocattr=%d)\n",
            g_hooked_context, g_hooked_access, g_hooked_status_read, g_hooked_status_mmap,
-           selinux_setprocattr_addr != 0);
+           g_hooked_sidtab_stats, selinux_setprocattr_addr != 0);
     return 0;
 err:
     kp_uninstall_hooks();
@@ -1128,6 +917,10 @@ int selinux_hide_enable(void)
     if (!selinux_sepolicy_backup_ready()) {
         log_boot("selinux_hide: no backup sepolicy available, please save feature and reboot to retry\n");
         return -EAGAIN;
+    }
+    if (!selinux_sepolicy_query_hooks_ready()) {
+        logkfw("selinux_hide: query redirect hooks unavailable, not enabling\n");
+        return -ENOENT;
     }
 
     rc = selinux_hide_install_hooks();
@@ -1287,18 +1080,18 @@ int selinux_hide_init(void)
 
     kp_resolve_vma_offsets();
 
-    kp_security_cred_getsecid = (security_cred_getsecid_fn)kallsyms_lookup_name("security_cred_getsecid");
     kp_selinux_state_addr = lookup_name_with_suffix("selinux_state");
 
     sel_write_context_addr = lookup_name_with_suffix("sel_write_context");
     sel_write_access_addr = lookup_name_with_suffix("sel_write_access");
     sel_read_handle_status_addr = lookup_name_with_suffix("sel_read_handle_status");
     sel_mmap_handle_status_addr = lookup_name_with_suffix("sel_mmap_handle_status");
+    sel_read_sidtab_hash_stats_addr = lookup_name_with_suffix("sel_read_sidtab_hash_stats");
     selinux_setprocattr_addr = lookup_name_with_suffix("selinux_setprocattr");
 
     log_boot("selinux_hide: sel_write_context: %llx, sel_write_access: %llx, selinux_setprocattr: %llx\n",
              sel_write_context_addr, sel_write_access_addr, selinux_setprocattr_addr);
-    log_boot("selinux_hide: sel_read_handle_status: %llx, sel_mmap_handle_status: %llx, cred_getsecid: %llx\n",
-             sel_read_handle_status_addr, sel_mmap_handle_status_addr, (unsigned long)kp_security_cred_getsecid);
+    log_boot("selinux_hide: sel_read_handle_status: %llx, sel_mmap_handle_status: %llx, sidtab_stats: %llx\n",
+             sel_read_handle_status_addr, sel_mmap_handle_status_addr, sel_read_sidtab_hash_stats_addr);
     return 0;
 }

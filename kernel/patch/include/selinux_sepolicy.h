@@ -47,8 +47,15 @@ bool selinux_sepolicy_backup_ready(void);
 
 bool selinux_sepolicy_snapshot_dirty(void);
 
-int selinux_sepolicy_clean_eval_enter(void);
+#define KP_CLEAN_EVAL_NONE 0
+#define KP_CLEAN_EVAL_QUERY 1
+#define KP_CLEAN_EVAL_SETPROCATTR 2
+
+int selinux_sepolicy_clean_eval_enter(int mode);
 void selinux_sepolicy_clean_eval_leave(void);
+
+bool selinux_sepolicy_query_hooks_ready(void);
+void selinux_sepolicy_flush_sidtab_sync(void);
 
 /* Query helpers that answer against the deep copy. */
 int selinux_sepolicy_context_to_sid(const char *scontext, u32 scontext_len, u32 *out_sid, gfp_t gfp);
@@ -57,11 +64,9 @@ int selinux_sepolicy_context_str_to_sid(const char *scontext, u32 *out_sid, gfp_
 void selinux_sepolicy_compute_av_user(u32 ssid, u32 tsid, u16 tclass, struct av_decision *avd);
 
 u32 selinux_sepolicy_clean_seq(void);
+u32 selinux_sepolicy_clean_policyload(void);
 #define KP_AVD_CLEAN_SEQNO 1
 
 int selinux_sepolicy_clean_deny_unknown(void);
-
-/* The queries above compute entirely against the deep copy (KernelSU style);
- * no redirect scope is needed or provided any more. */
 
 #endif
