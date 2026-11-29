@@ -76,8 +76,7 @@ static remap_pfn_range_fn kp_remap_pfn_range;
 typedef ssize_t (*sel_write_op_fn)(struct file *file, char *buf, size_t size);
 typedef int (*sel_mmap_status_fn)(struct file *, struct vm_area_struct *);
 typedef ssize_t (*sel_read_status_fn)(struct file *, char __user *, size_t, loff_t *);
-typedef int (*selinux_setprocattr_3_fn)(const char *, void *, size_t);
-typedef int (*selinux_setprocattr_4_fn)(void *, const char *, void *, size_t);
+typedef int (*selinux_setprocattr_fn)(const char *, void *, size_t);
 
 static unsigned long sel_write_context_addr;
 static unsigned long sel_write_access_addr;
@@ -88,8 +87,7 @@ static unsigned long selinux_setprocattr_addr;
 
 static sel_write_op_fn orig_context_write;
 static sel_write_op_fn orig_access_write;
-static selinux_setprocattr_3_fn orig_setprocattr_3;
-static selinux_setprocattr_4_fn orig_setprocattr_4;
+static selinux_setprocattr_fn orig_setprocattr;
 static sel_read_status_fn orig_sel_read_handle_status;
 static sel_mmap_status_fn orig_sel_mmap_handle_status;
 static sel_read_status_fn orig_sel_read_sidtab_hash_stats;
@@ -420,50 +418,23 @@ static ssize_t my_write_access(struct file *file, char *buf, size_t size)
 
 /* ---- setprocattr handler ---- */
 
-static int my_setprocattr_3(const char *name, void *value, size_t size)
+static int my_setprocattr(const char *name, void *value, size_t size)
 {
     uid_t uid = current_uid();
     int rc;
 
     if (likely(uid < 10000) || !name || lib_strcmp(name, "current"))
-        return orig_setprocattr_3(name, value, size);
+        return orig_setprocattr(name, value, size);
 
     if (selinux_sepolicy_clean_eval_enter(KP_CLEAN_EVAL_SETPROCATTR) == 0) {
-        rc = orig_setprocattr_3(name, value, size);
+        rc = orig_setprocattr(name, value, size);
         selinux_sepolicy_clean_eval_leave();
     } else {
         if (!g_setprocattr_busy_warned) {
             g_setprocattr_busy_warned = true;
             logkfw("selinux_hide: setprocattr: redirect slots busy, using the stock path\n");
         }
-        rc = orig_setprocattr_3(name, value, size);
-    }
-
-    if (unlikely(selinux_hide_query_log != KP_QLOG_OFF)) {
-        char vbuf[96];
-        kp_qlog_str(vbuf, value, size, sizeof(vbuf) - 1);
-        logkfi("query setprocattr uid=%u name=%s value=%s rc=%d\n", (unsigned int)uid, name, vbuf, rc);
-    }
-    return rc;
-}
-
-static int my_setprocattr_4(void *p, const char *name, void *value, size_t size)
-{
-    uid_t uid = current_uid();
-    int rc;
-
-    if (likely(uid < 10000) || !name || lib_strcmp(name, "current"))
-        return orig_setprocattr_4(p, name, value, size);
-
-    if (selinux_sepolicy_clean_eval_enter(KP_CLEAN_EVAL_SETPROCATTR) == 0) {
-        rc = orig_setprocattr_4(p, name, value, size);
-        selinux_sepolicy_clean_eval_leave();
-    } else {
-        if (!g_setprocattr_busy_warned) {
-            g_setprocattr_busy_warned = true;
-            logkfw("selinux_hide: setprocattr: redirect slots busy, using the stock path\n");
-        }
-        rc = orig_setprocattr_4(p, name, value, size);
+        rc = orig_setprocattr(name, value, size);
     }
 
     if (unlikely(selinux_hide_query_log != KP_QLOG_OFF)) {
@@ -739,8 +710,7 @@ static void kp_uninstall_hooks(void)
 
     orig_context_write = NULL;
     orig_access_write = NULL;
-    orig_setprocattr_3 = NULL;
-    orig_setprocattr_4 = NULL;
+    orig_setprocattr = NULL;
     orig_sel_read_handle_status = NULL;
     orig_sel_mmap_handle_status = NULL;
     orig_sel_read_sidtab_hash_stats = NULL;
@@ -807,14 +777,11 @@ static int selinux_hide_install_hooks(void)
     }
 
     /* setprocattr is reached through the LSM hook list (no data slot we can
-     * address), keep the inline hook with the matching 3/4-arg ABI. */
+     * address); its signature dropped task_struct *p in Linux 4.13, so every
+     * supported kernel (>= 4.19) uses (name, value, size). */
     if (selinux_setprocattr_addr) {
-        if (kver >= VERSION(5, 10, 0))
-            rc = kp_install_hook(selinux_setprocattr_addr, (void *)my_setprocattr_3,
-                                 (void **)&orig_setprocattr_3, "selinux_setprocattr");
-        else
-            rc = kp_install_hook(selinux_setprocattr_addr, (void *)my_setprocattr_4,
-                                 (void **)&orig_setprocattr_4, "selinux_setprocattr");
+        rc = kp_install_hook(selinux_setprocattr_addr, (void *)my_setprocattr,
+                             (void **)&orig_setprocattr, "selinux_setprocattr");
         log_boot("selinux_hide: installed hook for selinux_setprocattr\n");
         if (rc) goto err;
     }
