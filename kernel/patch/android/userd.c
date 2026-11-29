@@ -1849,7 +1849,7 @@ static kp_dentry_path_raw_t kp_dentry_path_raw;
 
 static void refresh_packages_list_tmp_rename(struct dentry *tmp_dentry)
 {
-    char path[128];
+    char path[512];
     char *buf;
 
     if (!tmp_dentry || !kp_dentry_path_raw) {
@@ -1858,7 +1858,10 @@ static void refresh_packages_list_tmp_rename(struct dentry *tmp_dentry)
 
     buf = kp_dentry_path_raw(tmp_dentry, path, sizeof(path));
     if (IS_ERR(buf)) {
-        log_boot("packages.list rename: dentry_path_raw failed\n");
+        long err = PTR_ERR(buf);
+        if (err != -ENAMETOOLONG) {
+            log_boot("packages.list rename: dentry_path_raw failed: %ld\n", err);
+        }
         return;
     }
 
