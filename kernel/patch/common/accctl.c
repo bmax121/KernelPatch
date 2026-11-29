@@ -73,6 +73,7 @@ int set_all_allow_sctx(const char *sctx)
 int commit_kernel_su()
 {
     struct cred *new = prepare_kernel_cred(0);
+    if (!new) return -ENOMEM;
     set_security_override(new, all_allow_sid);
     return commit_creds(new);
 }
@@ -91,10 +92,16 @@ int commit_common_su(uid_t to_uid, const char *sctx)
         goto out;
     }
 
+    struct cred *new = prepare_creds();
+    if (!new) {
+        rc = -ENOMEM;
+        goto out;
+    }
+
     struct thread_info *thi = current_thread_info();
     thi->flags &= ~(_TIF_SECCOMP);
 
-    if (task_struct_offset.comm_offset > 0) {
+    if (task_struct_offset.seccomp_offset > 0) {
         struct seccomp *seccomp = (struct seccomp *)((uintptr_t)task + task_struct_offset.seccomp_offset);
         seccomp->mode = SECCOMP_MODE_DISABLED;
         // only be called when the task is exiting, so no barriers
@@ -103,11 +110,10 @@ int commit_common_su(uid_t to_uid, const char *sctx)
     }
 
     ext->sel_allow = 1;
-    struct cred *new = prepare_creds();
     su_cred(new, to_uid);
 
     struct group_info *group_info = groups_alloc(0);
-    set_groups(new, group_info);
+    if (group_info) set_groups(new, group_info);
 
     if (sctx && sctx[0]) {
         ext->sel_allow = !!set_security_override_from_ctx(new, sctx);
@@ -150,7 +156,7 @@ int task_su(pid_t pid, uid_t to_uid, const char *sctx)
     struct thread_info *thi = get_task_thread_info(task);
     thi->flags &= ~(_TIF_SECCOMP);
 
-    if (task_struct_offset.comm_offset > 0) {
+    if (task_struct_offset.seccomp_offset > 0) {
         struct seccomp *seccomp = (struct seccomp *)((uintptr_t)task + task_struct_offset.seccomp_offset);
         seccomp->mode = SECCOMP_MODE_DISABLED;
         // only be called when the task is exiting, so no barriers
