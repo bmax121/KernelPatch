@@ -236,7 +236,11 @@ typedef struct
 } scratch_t;
 
 #define SCRATCH_DESC_TABLE (0x3ull)
-#define SCRATCH_DESC_PAGE (0x703ull) // V|AF|SH inner|AttrIndx 0|EL1 RW (no contiguous)
+/* Linux PIE uses USER/DBM/PXN/UXN as permission index bits. The legacy
+ * 0x703 descriptor selects index 0 (no access) with TCR2_EL1.PIE enabled.
+ * WRITE(DBM)|PXN|UXN selects PAGE_KERNEL's index 0xe (RW), and is also
+ * writable, non-executable kernel memory under the legacy permission ABI. */
+#define SCRATCH_DESC_PAGE (0x0068000000000703ull)
 
 static int scratch_prep(map_data_t *data, scratch_t *sc)
 {
@@ -455,7 +459,8 @@ static uint64_t install_kp_linear(map_data_t *data, scratch_t *sc)
             uint64_t base = ((i << top_shift) | high_mask) & 0xFFFFFFFFFFFFFFFFull;
             // V | 1GB block | AF | SH inner | AttrIndx 0 | EL1 RW
             for (uint64_t k = 0; k < run; k++) {
-                *(uint64_t *)(pgd + (i + k) * 8) = (((ram_base >> 30) + k) << 30) | 0x701ull;
+                *(uint64_t *)(pgd + (i + k) * 8) =
+                    (((ram_base >> 30) + k) << 30) | (SCRATCH_DESC_PAGE & ~2ull);
             }
             flush_tlb_all();
             // linear_voffset so that pa + lv lands inside the window run
