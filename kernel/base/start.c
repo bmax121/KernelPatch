@@ -526,12 +526,16 @@ void restore_map()
     uint64_t end = start + start_preset.map_backup_len;
     log_boot("Restore: %llx, %llx\n", start, end);
 
-    for (uint64_t i = start; i < align_ceil(end, page_size); i += page_size) {
+    /* The anchor need not be page-aligned. Never write into the next page
+     * before making that page writable; GKI 6.18 maps text read-only. */
+    for (uint64_t i = align_floor(start, page_size); i < end; i += page_size) {
         uint64_t *pte = pgtable_entry_kernel(i);
         uint64_t orig = *pte;
         *pte = (orig | PTE_DBM) & ~PTE_RDONLY;
         flush_tlb_kernel_page(i);
-        for (uint64_t j = i; j >= start && j < end && j < i + page_size; j += 8) {
+        uint64_t copy_start = i > start ? i : start;
+        uint64_t copy_end = i + page_size < end ? i + page_size : end;
+        for (uint64_t j = copy_start; j < copy_end; j += 8) {
             *(uint64_t *)j = *(uint64_t *)(start_preset.map_backup + (j - start));
         }
         *pte = orig;

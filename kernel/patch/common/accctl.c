@@ -25,6 +25,7 @@
 #include <security/selinux/include/security.h>
 #include <predata.h>
 #include <linux/slab.h>
+#include <avc_compat.h>
 
 extern void kp_debug_write(const char *fmt, ...);
 
@@ -200,10 +201,7 @@ static int avc_denied_replace(struct selinux_state *_state, void *_ssid, void *_
     return rc;
 
 allow:
-    struct av_decision *avd = (struct av_decision *)_avd;
-    if ((uint64_t)_state <= 0xffffffffL) {
-        avd = (struct av_decision *)_flags;
-    }
+    struct av_decision *avd = (struct av_decision *)kp_avc_denied_avd(_state, _flags, _avd);
     avd->allowed = 0xffffffff;
     avd->auditallow = 0;
     avd->auditdeny = 0;

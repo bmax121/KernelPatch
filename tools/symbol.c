@@ -188,6 +188,7 @@ void select_map_area(kallsym_t *kallsym, char *image_buf, int imglen, int32_t *m
     *max_size = hole_size;
 
 #define NOP 0xD503201F
+#define BTI_C 0xD503245F
 #define PAC 0xd503233f
 #define AUT 0xd50323bf
 #define PAC_MASK 0xFFFFFD1F
@@ -205,7 +206,10 @@ void select_map_area(kallsym_t *kallsym, char *image_buf, int imglen, int32_t *m
         if ((insn & 0xFFFFFD1F) == 0xD503211F) {
             pos = i;
             count++;
-            *(uint32_t *)(image_buf + addr + pos) = NOP;
+            /* PACIASP/PACIBSP also act as BTI landing pads. Keep a landing
+             * pad after disabling signing; authentication becomes NOP. */
+            *(uint32_t *)(image_buf + addr + pos) =
+                (insn == 0xD503233F || insn == 0xD503237F) ? BTI_C : NOP;
         }
     }
 
@@ -225,10 +229,15 @@ void select_map_area(kallsym_t *kallsym, char *image_buf, int imglen, int32_t *m
             }
         }
         tools_logi("second_pos: %x \n", second_pos);
-        *(uint32_t *)(image_buf + addr + second_pos) = NOP;
+        if (second_pos) {
+            uint32_t insn = *(uint32_t *)(image_buf + addr + second_pos);
+            *(uint32_t *)(image_buf + addr + second_pos) =
+                (insn == 0xD503233F || insn == 0xD503237F) ? BTI_C : NOP;
+        }
     }
 
 #undef NOP
+#undef BTI_C
 #undef PAC
 #undef AUT
 #undef PAC_MASK
@@ -243,7 +252,11 @@ int fillin_map_symbol(kallsym_t *kallsym, char *img_buf, map_symbol_t *symbol, i
         symbol->memblock_reserve_relo = get_symbol_offset_exit(kallsym, img_buf, "__memblock_reserve");
     }
     
-    symbol->memblock_free_relo = get_symbol_offset_exit(kallsym, img_buf, "memblock_free");
+    /* map.c releases a physical address. New kernels reserve memblock_free
+     * for virtual pointers and expose the physical ABI under this name. */
+    symbol->memblock_free_relo = get_symbol_offset_zero(kallsym, img_buf, "memblock_phys_free");
+    if (!symbol->memblock_free_relo)
+        symbol->memblock_free_relo = get_symbol_offset_exit(kallsym, img_buf, "memblock_free");
 
     symbol->memblock_mark_nomap_relo = get_symbol_offset_zero(kallsym, img_buf, "memblock_mark_nomap");
 
