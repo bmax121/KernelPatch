@@ -18,6 +18,8 @@ set(SOURCES
     common.c
     bootimg.c
     x86_64.c
+    http_range.c
+    payload.c
 )
 
 add_executable(
@@ -40,3 +42,6 @@ find_package(ZLIB REQUIRED)
 target_include_directories(kptools PRIVATE ${ZLIB_INCLUDE_DIRS})
 
 target_link_libraries(kptools PRIVATE ${ZLIB_LIBRARIES})
+if(WIN32 AND NOT MSYS AND NOT CYGWIN)
+    target_link_libraries(kptools PRIVATE ws2_32 advapi32)
+endif()

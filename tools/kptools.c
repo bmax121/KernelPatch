@@ -25,6 +25,7 @@
 #include "common.h"
 #include "kpm.h"
 #include "x86_64.h"
+#include "payload.h"
 
 uint32_t version = 0;
 const char *program_name = NULL;
@@ -53,6 +54,7 @@ void print_usage(char **argv)
         "Unpack kernel: unpack <boot.img>\n  Repack Kernel: repack <boot.img>\n"
         "Unpack x86 bzImage: unpack-bzimage <bzImage> <kernel>\n"
         "Repack x86 bzImage: repack-bzimage <bzImage> <output>\n"
+        "Extract OTA payload: dump-ota <url_or_file> [-p boot] [-o out] [-l] [-x proxy] [-I]\n"
         "Options:\n"
         "  -i, --image PATH                 Kernel image path.\n"
         "  -k, --kpimg PATH                 KernelPatch image path.\n"
@@ -75,10 +77,120 @@ void print_usage(char **argv)
     fprintf(stdout, c, version, program_name);
 }
 
+static void print_dump_ota_usage(const char *prog)
+{
+    fprintf(stdout,
+            "Usage: %s dump-ota <URL_OR_FILE> [Options...]\n\n"
+            "Extract partitions (default: boot) directly from a remote HTTP/HTTPS OTA ZIP\n"
+            "via HTTP Range requests or from a local OTA ZIP / payload.bin.\n\n"
+            "Options:\n"
+            "  -p, --partitions LIST   Comma-separated partitions or 'all' (default: boot)\n"
+            "  -o, --out PATH          Output file (single partition) or directory\n"
+            "  -l, --list              List partitions and hashes in payload manifest\n"
+            "  -H, --header HDR        Extra HTTP header, e.g. 'Cookie: ...' (repeatable)\n"
+            "  -x, --proxy URL         HTTP proxy URL (or set HTTPS_PROXY / HTTP_PROXY)\n"
+            "  -t, --timeout SEC       Network connect/IO timeout in seconds (default: 10)\n"
+            "  -C, --ca-cert PATH      CA certificate file or directory\n"
+            "  -I, --insecure          Skip TLS certificate verification\n"
+            "      --no-verify         Skip SHA-256 verification\n"
+            "  -h, --help              Print this message\n",
+            prog);
+}
+
+static int handle_dump_ota(const char *prog, int argc, char *argv[])
+{
+    const char *headers[32] = { 0 };
+    payload_dump_opts_t opts = {
+        .partitions = "boot",
+        .headers = headers,
+        .timeout_sec = 10,
+        .verify_hash = true,
+    };
+
+    enum { OPT_NO_VERIFY = 1000 };
+    static const struct option longopts[] = {
+        { "help", no_argument, NULL, 'h' },
+        { "list", no_argument, NULL, 'l' },
+        { "partitions", required_argument, NULL, 'p' },
+        { "out", required_argument, NULL, 'o' },
+        { "header", required_argument, NULL, 'H' },
+        { "proxy", required_argument, NULL, 'x' },
+        { "timeout", required_argument, NULL, 't' },
+        { "ca-cert", required_argument, NULL, 'C' },
+        { "insecure", no_argument, NULL, 'I' },
+        { "no-verify", no_argument, NULL, OPT_NO_VERIFY },
+        { 0, 0, 0, 0 },
+    };
+
+    optind = 1;
+    while (optind < argc) {
+        int c = getopt_long(argc, argv, "hlp:o:H:x:t:C:I", longopts, NULL);
+        if (c == -1) {
+            if (optind < argc && !opts.source) {
+                opts.source = argv[optind++];
+                continue;
+            }
+            break;
+        }
+        switch (c) {
+        case 'h':
+            print_dump_ota_usage(prog);
+            return 0;
+        case 'l':
+            opts.list_only = true;
+            break;
+        case 'p':
+            opts.partitions = optarg;
+            break;
+        case 'o':
+            opts.out_path = optarg;
+            break;
+        case 'H':
+            if (opts.num_headers < 32) headers[opts.num_headers++] = optarg;
+            break;
+        case 'x':
+            opts.proxy_url = optarg;
+            break;
+        case 't':
+            opts.timeout_sec = atoi(optarg);
+            if (opts.timeout_sec <= 0) opts.timeout_sec = 10;
+            break;
+        case 'C':
+            opts.ca_cert_path = optarg;
+            break;
+        case 'I':
+            opts.insecure = true;
+            break;
+        case OPT_NO_VERIFY:
+            opts.verify_hash = false;
+            break;
+        default:
+            print_dump_ota_usage(prog);
+            return 1;
+        }
+    }
+
+    if (!opts.source) {
+        print_dump_ota_usage(prog);
+        return 1;
+    }
+    if (opts.partitions && (strncmp(opts.partitions, "http://", 7) == 0 ||
+                            strncmp(opts.partitions, "https://", 8) == 0 ||
+                            strstr(opts.partitions, "://") != NULL)) {
+        tools_loge_exit("invalid -p/--partitions value '%s' (use -x/--proxy for proxy URL)\n", opts.partitions);
+    }
+
+    set_log_enable(true);
+    return payload_dump(&opts) == 0 ? 0 : 1;
+}
+
 int main(int argc, char *argv[])
 {
     version = (MAJOR << 16) + (MINOR << 8) + PATCH;
     program_name = argv[0];
+    if (argc >= 2 && strcmp(argv[1], "dump-ota") == 0) {
+        return handle_dump_ota(argv[0], argc - 1, argv + 1);
+    }
     if (argc > 3 && strcmp(argv[1], "unpack-bzimage") == 0) {
         set_log_enable(true);
         x86_bzimage_t image;
