@@ -964,10 +964,296 @@ static bool kp_blob_is_clean(const void *blob, size_t len)
 }
 
 typedef int (*security_read_policy_compat_fn)(void *state, void **data, size_t *len);
+typedef void *(*kp_vmalloc_user_fn)(unsigned long size);
 
 static security_read_policy_compat_fn kp_security_read_policy_compat;
 static unsigned long kp_sepolicy_state_addr;
 static bool kp_sepolicy_read_logged;
+
+/* ---- < 5.10 security_read_policy overflow guard ----
+ *
+ * On legacy kernels (< 5.10, e.g. 4.19), security_load_policy() stores the raw
+ * input length in policydb.len while policydb_read() adds missing self-bits in
+ * type_attr_map_array (+12 bytes per empty attribute in secilc policies).
+ * security_read_policy() allocates vmalloc_user(policydb.len) and calls
+ * policydb_write(), whose put_entry() lacks bounds checks on 4.14/4.19 and
+ * writes past the vmalloc guard page (or fails -EINVAL on 5.4).
+ *
+ * Redirect policydb_write() into a generously sized vmalloc_user buffer when
+ * inside security_read_policy(), retrying once outside policy_rwlock if the
+ * initial cached capacity is missing or too small.
+ */
+
+#define KP_READ_GUARD_SLOTS 8
+#define KP_READ_GUARD_MIN_SLACK (256u << 10)
+#define KP_READ_GUARD_MAX_IN_LEN (32u << 20)
+
+struct kp_read_guard_slot
+{
+    void *task;
+    void **data_ptr;
+    size_t *len_ptr;
+    void *big_buf;
+    size_t big_cap;
+    char *orig_fp_data;
+    size_t orig_fp_len;
+    size_t written;
+    size_t need_cap;
+    bool active;
+    bool swapped;
+    bool overflowed;
+};
+
+static DEFINE_SPINLOCK(g_read_guard_lock);
+static struct kp_read_guard_slot g_read_guard_slots[KP_READ_GUARD_SLOTS];
+static size_t g_read_guard_last_cap;
+static kp_vmalloc_user_fn kp_vmalloc_user_sym;
+static bool kp_vmalloc_user_probed;
+static bool g_read_guard_installed;
+static bool g_read_guard_expand_logged;
+
+static void *kp_alloc_user_blob(unsigned long size)
+{
+    void *p;
+
+    if (!kp_vmalloc_user_probed) {
+        kp_vmalloc_user_sym = (kp_vmalloc_user_fn)lookup_name_with_suffix("vmalloc_user");
+        kp_vmalloc_user_probed = true;
+    }
+    if (kp_vmalloc_user_sym) return kp_vmalloc_user_sym(size);
+    p = kp_vmalloc(size);
+    if (p) lib_memset(p, 0, size);
+    return p;
+}
+
+static void kp_read_guard_free(const void *addr)
+{
+    if (!addr) return;
+    if (kfunc(kvfree)) kfunc(kvfree)(addr);
+    else kp_vfree(addr);
+}
+
+static struct kp_read_guard_slot *kp_find_read_guard_slot(void *task)
+{
+    unsigned long flags;
+    struct kp_read_guard_slot *found = NULL;
+
+    flags = kp_private_spin_lock(&g_read_guard_lock);
+    for (int i = 0; i < KP_READ_GUARD_SLOTS; i++) {
+        if (g_read_guard_slots[i].active && g_read_guard_slots[i].task == task) {
+            found = &g_read_guard_slots[i];
+            break;
+        }
+    }
+    kp_private_spin_unlock(&g_read_guard_lock, flags);
+    return found;
+}
+
+static void before_security_read_policy_guard(hook_fargs3_t *a, void *u)
+{
+    unsigned long flags;
+    size_t hint_cap;
+    void *buf = NULL;
+
+    flags = kp_private_spin_lock(&g_read_guard_lock);
+    hint_cap = g_read_guard_last_cap;
+    kp_private_spin_unlock(&g_read_guard_lock, flags);
+
+    if (hint_cap > 0) buf = kp_alloc_user_blob(hint_cap);
+
+    flags = kp_private_spin_lock(&g_read_guard_lock);
+    for (int i = 0; i < KP_READ_GUARD_SLOTS; i++) {
+        if (!g_read_guard_slots[i].active) {
+            struct kp_read_guard_slot *s = &g_read_guard_slots[i];
+            s->active = true;
+            s->task = current;
+            s->data_ptr = (void **)(uintptr_t)a->arg1;
+            s->len_ptr = (size_t *)(uintptr_t)a->arg2;
+            s->big_buf = buf;
+            s->big_cap = buf ? hint_cap : 0;
+            s->orig_fp_data = NULL;
+            s->orig_fp_len = 0;
+            s->written = 0;
+            s->need_cap = 0;
+            s->swapped = false;
+            s->overflowed = false;
+            buf = NULL;
+            break;
+        }
+    }
+    kp_private_spin_unlock(&g_read_guard_lock, flags);
+
+    if (buf) kp_vfree(buf);
+}
+
+static void before_policydb_write_guard(hook_fargs2_t *a, void *u)
+{
+    struct policy_file *fp = (struct policy_file *)(uintptr_t)a->arg1;
+    struct kp_read_guard_slot *s;
+    size_t slack, need;
+
+    if (!fp || !fp->data || !fp->len || fp->len > KP_READ_GUARD_MAX_IN_LEN) return;
+
+    s = kp_find_read_guard_slot(current);
+    if (!s) return;
+
+    slack = fp->len >> 1;
+    if (slack < KP_READ_GUARD_MIN_SLACK) slack = KP_READ_GUARD_MIN_SLACK;
+    need = fp->len + slack;
+    if (need < fp->len) return;
+
+    if (!s->big_buf || s->big_cap < need) {
+        s->need_cap = need;
+        s->swapped = false;
+        a->skip_origin = 1;
+        a->ret = (uint64_t)(int64_t)(-EAGAIN);
+        return;
+    }
+
+    /* Store state in the per-task slot rather than a->local: hook_wrap chains
+     * share a single hook_fargs instance, and android/sepolicy_flags.c uses
+     * a->local.data0 on the same policydb_write hook chain. */
+    s->orig_fp_data = fp->data;
+    s->orig_fp_len = fp->len;
+    s->swapped = true;
+    fp->data = (char *)s->big_buf;
+    fp->len = s->big_cap;
+}
+
+static void after_policydb_write_guard(hook_fargs2_t *a, void *u)
+{
+    struct policy_file *fp = (struct policy_file *)(uintptr_t)a->arg1;
+    struct kp_read_guard_slot *s;
+    char *orig_data;
+    size_t orig_len, written;
+
+    if (!fp) return;
+    s = kp_find_read_guard_slot(current);
+    if (!s || !s->swapped) return;
+
+    orig_data = s->orig_fp_data;
+    orig_len = s->orig_fp_len;
+    s->swapped = false;
+
+    if ((int)a->ret != 0) {
+        fp->data = orig_data;
+        fp->len = orig_len;
+        return;
+    }
+
+    written = (size_t)(fp->data - (char *)s->big_buf);
+    if (written <= orig_len) {
+        lib_memcpy(orig_data, s->big_buf, written);
+        fp->data = orig_data + written;
+        fp->len = orig_len - written;
+        s->overflowed = false;
+    } else {
+        s->written = written;
+        s->overflowed = true;
+        fp->data = orig_data;
+        fp->len = orig_len;
+    }
+}
+
+static void after_security_read_policy_guard(hook_fargs3_t *a, void *u)
+{
+    struct kp_read_guard_slot *s;
+    security_read_policy_compat_fn orig_fn;
+    unsigned long flags;
+
+    s = kp_find_read_guard_slot(current);
+    if (!s) return;
+    orig_fn = (security_read_policy_compat_fn)wrap_get_origin_func(a);
+
+    for (int tries = 0; tries < 2 && (int)a->ret == -EAGAIN && s->need_cap > 0; tries++) {
+        size_t cap = s->need_cap;
+        void *new_buf;
+
+        s->need_cap = 0;
+        if (s->data_ptr && *s->data_ptr) {
+            kp_read_guard_free(*s->data_ptr);
+            *s->data_ptr = NULL;
+        }
+        if (s->len_ptr) *s->len_ptr = 0;
+        if (s->big_buf) {
+            kp_vfree(s->big_buf);
+            s->big_buf = NULL;
+            s->big_cap = 0;
+        }
+
+        new_buf = kp_alloc_user_blob(cap);
+        if (!new_buf) {
+            a->ret = (uint64_t)(int64_t)(-ENOMEM);
+            break;
+        }
+        s->big_buf = new_buf;
+        s->big_cap = cap;
+
+        flags = kp_private_spin_lock(&g_read_guard_lock);
+        if (cap > g_read_guard_last_cap) g_read_guard_last_cap = cap;
+        kp_private_spin_unlock(&g_read_guard_lock, flags);
+
+        a->ret = (uint64_t)(int64_t)orig_fn((void *)(uintptr_t)a->arg0, (void **)(uintptr_t)a->arg1,
+                                             (size_t *)(uintptr_t)a->arg2);
+    }
+
+    if ((int)a->ret == 0 && s->overflowed && s->big_buf && s->data_ptr && s->len_ptr) {
+        if (*s->data_ptr) kp_read_guard_free(*s->data_ptr);
+        *s->data_ptr = s->big_buf;
+        *s->len_ptr = s->written;
+        s->big_buf = NULL;
+        if (!g_read_guard_expand_logged) {
+            g_read_guard_expand_logged = true;
+            log_boot("selinux_sepolicy: expanded read buffer to %zu bytes to prevent policydb_write overflow\n",
+                     s->written);
+        }
+    } else if (s->big_buf) {
+        kp_vfree(s->big_buf);
+        s->big_buf = NULL;
+    }
+
+    flags = kp_private_spin_lock(&g_read_guard_lock);
+    s->task = NULL;
+    s->data_ptr = NULL;
+    s->len_ptr = NULL;
+    s->big_cap = 0;
+    s->orig_fp_data = NULL;
+    s->orig_fp_len = 0;
+    s->written = 0;
+    s->need_cap = 0;
+    s->swapped = false;
+    s->overflowed = false;
+    s->active = false;
+    kp_private_spin_unlock(&g_read_guard_lock, flags);
+}
+
+static void kp_install_read_guard(void)
+{
+    unsigned long read_addr, write_addr;
+    hook_err_t rerr, werr;
+
+    if (g_read_guard_installed || kver >= VERSION(5, 10, 0)) return;
+    read_addr = lookup_name_with_suffix("security_read_policy");
+    write_addr = lookup_name_with_suffix("policydb_write");
+    if (!read_addr || !write_addr) return;
+
+    /* Install policydb_write guard before android_sepolicy_flags_fix() so our
+     * before handler swaps fp->data first and sepolicy_flags patches the
+     * expanded buffer before our after handler copies/hands it off. */
+    werr = hook_wrap2((void *)write_addr, before_policydb_write_guard, after_policydb_write_guard, NULL);
+    if (werr != HOOK_NO_ERR) {
+        log_boot("selinux_sepolicy: hook policydb_write guard rc=%d\n", werr);
+        return;
+    }
+    rerr = hook_wrap3((void *)read_addr, before_security_read_policy_guard, after_security_read_policy_guard, NULL);
+    if (rerr != HOOK_NO_ERR) {
+        hook_unwrap((void *)write_addr, before_policydb_write_guard, after_policydb_write_guard);
+        log_boot("selinux_sepolicy: hook security_read_policy guard rc=%d\n", rerr);
+        return;
+    }
+    g_read_guard_installed = true;
+    log_boot("selinux_sepolicy: installed policydb_write overflow guard (kver %x)\n", kver);
+}
 
 static int kp_sepolicy_read(void **data, size_t *len)
 {
@@ -1112,7 +1398,9 @@ static void kp_install_load_hook(void)
 {
     unsigned long addr;
 
-    if (g_load_hook_installed || !selinux_sepolicy_supported()) return;
+    if (!selinux_sepolicy_supported()) return;
+    kp_install_read_guard();
+    if (g_load_hook_installed) return;
     addr = lookup_name_with_suffix("security_load_policy");
     if (!addr) return;
     if (selinux_hide_is_without_sepolicy_state_version())
