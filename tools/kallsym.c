@@ -527,6 +527,32 @@ static int32_t find_approx_addresses_or_offset(kallsym_t *info, char *img, int32
     return ret;
 }
 
+/*
+ * The first entry of kallsyms_addresses[] is normally the address the image is
+ * loaded at, and kptools uses it as the base when it turns an entry into an
+ * offset inside the image. Some kernels keep a run of zero entries (absolute
+ * or stub symbols whose relocation was dropped) at the head of the table; the
+ * base is then the first non-zero entry after that run. find_num_syms() only
+ * records the prefix and never rewrites the image, so every reader of the
+ * table head has to go through this helper.
+ */
+static uint64_t get_addresses_table_base(kallsym_t *info, char *img, int32_t imglen, int32_t pos, int32_t elem_size)
+{
+    int64_t base_pos = pos;
+    /*
+     * Any position inside the zero prefix behaves like the position that
+     * follows it: the base is the first non-zero entry. This keeps the
+     * candidate walk identical to the previous back-fill, without writing
+     * to the image.
+     */
+    if (!info->has_relative_base && info->_zero_prefix_bytes > 0 && pos >= info->_approx_addresses_or_offsets_offset &&
+        pos < (int64_t)info->_approx_addresses_or_offsets_offset + info->_zero_prefix_bytes) {
+        base_pos = (int64_t)info->_approx_addresses_or_offsets_offset + info->_zero_prefix_bytes;
+    }
+    if (base_pos < 0 || base_pos + elem_size > imglen) return 0;
+    return uint_unpack(img + (int32_t)base_pos, elem_size, info->is_be);
+}
+
 static int find_num_syms(kallsym_t *info, char *img, int32_t imglen)
 {
 #define NSYMS_MAX_GAP 10
@@ -536,24 +562,96 @@ static int find_num_syms(kallsym_t *info, char *img, int32_t imglen)
     int32_t num_syms_elem_size = 4;
 
     int32_t approx_num_syms = info->_approx_addresses_or_offsets_num;
+    // retry_relo() can call this on the same kallsym_t more than once. Do not
+    // carry a prefix or kallsyms_num_syms location from a failed earlier attempt.
+    info->_zero_prefix_bytes = 0;
+    info->kallsyms_num_syms = 0;
+    info->kallsyms_num_syms_offset = 0;
+    int32_t num_syms_offset = 0;
+    int32_t num_syms = 0;
 
-    for (int32_t cand = approx_end; cand > approx_end - 4096; cand -= num_syms_elem_size) {
-        int nsyms = (int)int_unpack(img + cand, num_syms_elem_size, info->is_be);
-        if (!nsyms) continue;
-        if (approx_num_syms > nsyms && approx_num_syms - nsyms > NSYMS_MAX_GAP) continue;
-        if (nsyms > approx_num_syms && nsyms - approx_num_syms > NSYMS_MAX_GAP) continue;
-        // find
-        info->kallsyms_num_syms = nsyms;
-        info->kallsyms_num_syms_offset = cand;
+    int64_t candidate_start = (int64_t)approx_end - 4096;
+
+    /*
+     * Pass 1: the count in kallsyms_names and the one in kallsyms_addresses[]
+     * agree. Walk backwards from the end of kallsyms_names and take the first
+     * matching candidate; anything else is a stray integer.
+     */
+    for (int64_t cand = approx_end; cand >= 0 && cand > candidate_start; cand -= num_syms_elem_size) {
+        if (cand + num_syms_elem_size > imglen) continue;
+        int64_t val = int_unpack(img + cand, num_syms_elem_size, info->is_be);
+        if (val <= 0) continue;
+        int64_t diff = (int64_t)approx_num_syms - val;
+        if (diff < 0) diff = -diff;
+        if (diff > NSYMS_MAX_GAP) continue;
+        num_syms_offset = (int32_t)cand;
+        num_syms = (int32_t)val;
         break;
     }
 
-    if (!info->kallsyms_num_syms_offset || !info->kallsyms_num_syms) {
+    /*
+     * Pass 2: some images keep a short run of zero entries at the head of
+     * kallsyms_addresses[]: absolute/stub symbols whose relocation was dropped.
+     * The monotonic scan above then starts past them, so the counted entries
+     * are short by that run, the real kallsyms_num_syms is rejected, and every
+     * later index is shifted. Recover the real table head from the table end
+     * plus the candidate num_syms, but only record the prefix: the image is
+     * left untouched, so the repacked kernel keeps the stubs exactly as the
+     * vendor built them (/proc/kallsyms shows them at address 0, not _text).
+     *
+     * Pass 2 only runs when pass 1 found nothing, and only for
+     * kallsyms_addresses[]: in kallsyms_offsets[] a zero entry is a valid
+     * relative offset, not a dropped relocation.
+     */
+    int32_t elem_size = get_addresses_elem_size(info);
+    if (!num_syms_offset && !info->has_relative_base && elem_size == 8) {
+        for (int64_t cand = approx_end; cand >= 0 && cand > candidate_start; cand -= num_syms_elem_size) {
+            if (cand + num_syms_elem_size > imglen) continue;
+            int64_t val = int_unpack(img + cand, num_syms_elem_size, info->is_be);
+            if (val <= 0x100) continue;
+
+            int64_t implied = (int64_t)info->_approx_addresses_or_offsets_end - val * elem_size;
+            int64_t delta = implied - (int64_t)info->_approx_addresses_or_offsets_offset;
+            // the recovered head must sit a little before the scanned start
+            if (delta > 0 || delta < -0x1000) continue;
+            int64_t prefix_bytes = -delta;
+            if (prefix_bytes <= 0 || (prefix_bytes % elem_size) != 0) continue;
+            if (implied < 0 || implied + prefix_bytes > imglen) continue;
+
+            /*
+             * Only accept candidates whose prefix really is a run of zero
+             * entries. Some kernels instead stop the scan early on a zero tail
+             * (e.g. ZTE 4.14: 495 zero entries after the last symbol, followed
+             * by .rodata strings); there the scanned head is already correct
+             * and the bytes in front of it belong to the previous table.
+             */
+            int all_zero = 1;
+            for (int64_t off = 0; off < prefix_bytes; off += elem_size) {
+                if (uint_unpack(img + implied + off, elem_size, info->is_be)) {
+                    all_zero = 0;
+                    break;
+                }
+            }
+            if (!all_zero) continue;
+
+            num_syms_offset = (int32_t)cand;
+            num_syms = (int32_t)val;
+            info->_zero_prefix_bytes = (int32_t)prefix_bytes;
+            info->_approx_addresses_or_offsets_offset = (int32_t)implied;
+            info->_approx_addresses_or_offsets_num = num_syms;
+            tools_logi("kallsyms_addresses has a 0x%x byte zero prefix, table head 0x%08x (kept as-is)\n",
+                       info->_zero_prefix_bytes, (int32_t)implied);
+            break;
+        }
+    }
+
+    if (num_syms_offset) {
+        info->kallsyms_num_syms = num_syms;
+        info->kallsyms_num_syms_offset = num_syms_offset;
+        tools_logi("kallsyms_num_syms offset: 0x%08x, value: 0x%08x\n", num_syms_offset, num_syms);
+    } else {
         info->kallsyms_num_syms = approx_num_syms - NSYMS_MAX_GAP;
         tools_logw("can't find kallsyms_num_syms, try: 0x%08x\n", info->kallsyms_num_syms);
-    } else {
-        tools_logi("kallsyms_num_syms offset: 0x%08x, value: 0x%08x\n", info->kallsyms_num_syms_offset,
-                   info->kallsyms_num_syms);
     }
 
     if (info->arch == X86_64 && info->has_relative_base) {
@@ -834,7 +932,7 @@ static int correct_addresses_or_offsets_by_vectors(kallsym_t *info, char *img, i
     int base_cand_num = 1;
 
     if (!info->has_relative_base) {
-        uint64_t base = uint_unpack(img + info->_approx_addresses_or_offsets_offset, elem_size, info->is_be);
+        uint64_t base = get_addresses_table_base(info, img, imglen, info->_approx_addresses_or_offsets_offset, elem_size);
         base_cand[0] = base;
         if (info->kernel_base) {
             base_cand[base_cand_num++] = info->kernel_base;
@@ -930,7 +1028,15 @@ static int correct_addresses_or_offsets_by_banner(kallsym_t *info, char *img, in
         int32_t elem_size = info->has_relative_base ? get_offsets_elem_size(info) : get_addresses_elem_size(info);
         pos = info->_approx_addresses_or_offsets_offset;
 
-        int32_t end = pos + 4096 + elem_size;
+        /* Keep the candidate base and indexed banner entry inside the table
+         * and image. end is exclusive; last_candidate is inclusive. */
+        int64_t table_end = info->_approx_addresses_or_offsets_end;
+        if (table_end > imglen) table_end = imglen;
+        int64_t last_candidate = table_end - ((int64_t)index + 1) * elem_size;
+        int64_t end64 = (int64_t)pos + 4096 + elem_size;
+        if (end64 > last_candidate + 1) end64 = last_candidate + 1;
+        if (end64 <= pos) continue;
+        int32_t end = (int32_t)end64;
         for (; pos < end; pos += elem_size) {
             if (info->arch == X86_64 && info->has_relative_base) {
                 int32_t raw = (int32_t)int_unpack(img + pos + index * elem_size, elem_size, info->is_be);
@@ -945,7 +1051,7 @@ static int correct_addresses_or_offsets_by_banner(kallsym_t *info, char *img, in
                 }
                 continue;
             }
-            uint64_t base = uint_unpack(img + pos, elem_size, info->is_be);
+            uint64_t base = get_addresses_table_base(info, img, imglen, pos, elem_size);
             int32_t offset = uint_unpack(img + pos + index * elem_size, elem_size, info->is_be) - base;
             if (offset == target_offset) break;
         }
@@ -968,7 +1074,7 @@ static int correct_addresses_or_offsets_by_banner(kallsym_t *info, char *img, in
     } else {
         info->kallsyms_addresses_offset = pos;
         tools_logi("kallsyms_addresses offset: 0x%08x\n", pos);
-        info->kernel_base = uint_unpack(img + info->kallsyms_addresses_offset, elem_size, info->is_be);
+        info->kernel_base = get_addresses_table_base(info, img, imglen, info->kallsyms_addresses_offset, elem_size);
         tools_logi("kernel base address: 0x%llx\n", info->kernel_base);
     }
 
@@ -1127,6 +1233,7 @@ int32_t get_symbol_index_offset(kallsym_t *info, char *img, int32_t index)
 {
     int32_t elem_size;
     int32_t pos;
+    if (index < 0 || index >= info->kallsyms_num_syms) return -1;
     if (info->has_relative_base) {
         elem_size = get_offsets_elem_size(info);
         pos = info->kallsyms_offsets_offset;
@@ -1134,8 +1241,17 @@ int32_t get_symbol_index_offset(kallsym_t *info, char *img, int32_t index)
         elem_size = get_addresses_elem_size(info);
         pos = info->kallsyms_addresses_offset;
     }
-    if (info->has_relative_base) return decode_relative_symbol_offset(info, img + pos + index * elem_size);
-    uint64_t target = uint_unpack(img + pos + index * elem_size, elem_size, info->is_be);
+    int64_t entry_pos = (int64_t)pos + (int64_t)index * elem_size;
+    if (entry_pos < 0 || entry_pos + elem_size > INT32_MAX) return -1;
+    if (info->has_relative_base) return decode_relative_symbol_offset(info, img + (int32_t)entry_pos);
+    uint64_t target = uint_unpack(img + (int32_t)entry_pos, elem_size, info->is_be);
+    // A zero-prefix stub has no resolved address. Preserve the original zero
+    // value in the image and report a neutral offset to callers instead of
+    // wrapping 0 - kernel_base into a large, invalid image offset.
+    if (!target && info->_zero_prefix_bytes > 0 &&
+        (int64_t)index * elem_size < info->_zero_prefix_bytes) {
+        return 0;
+    }
     return (int32_t)(target - info->kernel_base);
 }
 

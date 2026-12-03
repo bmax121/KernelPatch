@@ -106,6 +106,9 @@ typedef struct
     int32_t _approx_addresses_or_offsets_offset;
     int32_t _approx_addresses_or_offsets_end;
     int32_t _approx_addresses_or_offsets_num;
+    // kallsyms_addresses[] only: bytes of zero (unrelocated stub) entries at the table head.
+    // The image is never rewritten, so readers of the table head add this before taking the base.
+    int32_t _zero_prefix_bytes;
     int32_t _marker_num;
 
     int32_t try_relo;
