@@ -467,6 +467,8 @@ static void before(hook_fargs6_t *args, void *udata)
         is_authed = 1;
     } else if (su_allow) {
         is_trusted_caller = 1;
+    } else if (current_uid() == 0) {
+        is_trusted_caller = 1;
     }
 
     if (!is_trusted_caller) return;
