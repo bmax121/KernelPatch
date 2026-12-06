@@ -1964,14 +1964,22 @@ static void hook_rename_lsm(void)
 
 #define EV_KEY 0x01
 #define KEY_VOLUMEDOWN 114
+#define KEY_VOLUMEUP 115
 
 int android_is_safe_mode = 0;
 KP_EXPORT_SYMBOL(android_is_safe_mode);
+
+int android_is_fastbootd_requested = 0;
+KP_EXPORT_SYMBOL(android_is_fastbootd_requested);
+
+int android_boot_completed = 0;
+KP_EXPORT_SYMBOL(android_boot_completed);
 
 // void input_handle_event(struct input_dev *dev, unsigned int type, unsigned int code, int value)
 static void before_input_handle_event(hook_fargs4_t *args, void *udata)
 {
     static unsigned int volumedown_pressed_count = 0;
+    static unsigned int volumeup_pressed_count = 0;
     unsigned int type = args->arg1;
     unsigned int code = args->arg2;
     int value = args->arg3;
@@ -1980,6 +1988,13 @@ static void before_input_handle_event(hook_fargs4_t *args, void *udata)
         if (volumedown_pressed_count == 3) {
             log_boot("entering safemode ...");
             android_is_safe_mode = 1;
+        }
+    }
+    if (value && type == EV_KEY && code == KEY_VOLUMEUP && !android_boot_completed) {
+        volumeup_pressed_count++;
+        if (volumeup_pressed_count == 3) {
+            log_boot("fastbootd rescue requested ...");
+            android_is_fastbootd_requested = 1;
         }
     }
 }

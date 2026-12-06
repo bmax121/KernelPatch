@@ -12,6 +12,8 @@
 #include <selinux_hide.h>
 #ifdef ANDROID
 extern int android_is_safe_mode;
+extern int android_is_fastbootd_requested;
+extern int android_boot_completed;
 #endif
 
 int report_user_event(const char *event, const char *args)
@@ -37,7 +39,10 @@ int report_user_event(const char *event, const char *args)
         selinux_hide_post_fs_data(safe_args);
     }
     if (lib_strcmp(safe_event, "boot-completed") == 0) {
-
+        #ifdef ANDROID
+        android_boot_completed = 1;
+        android_is_fastbootd_requested = 0;
+        #endif
     }
     if (lib_strcmp(safe_event, "uid_listener") == 0 && lib_strcmp(safe_args, "package-list-updated") == 0) {
         int trust_rc = refresh_trusted_manager_state();
