@@ -46,9 +46,3 @@ gdb_*.cmd
 *.py
 __pycache__/
 *.cpio
-
-# the x86 port's test harness is part of the tree, so it has to be re-included
-# after the blanket *.sh / *.py rules above
-!x86_test.c
-!x86_test_initramfs.sh
-!x86_test_run.sh
