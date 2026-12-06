@@ -23,6 +23,8 @@ kptools 的功能：
 
 - [内核修补模块](./module.md)
 
+- [x86-64 移植](./x86.md)
+
 ### [kpuser](/user/)
 
 kpuser 是 KernelPatch 的用户空间头文件与库，可以直接嵌入到你的程序中使用。

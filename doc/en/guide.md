@@ -23,6 +23,8 @@ kptools serves the following purposes:
 
 - [Kernel Patch Module](./module.md)
 
+- [x86-64 Port](./x86.md)
+
 ### [kpuser](/user/)
 
 kpuser is the user space header file and library for KernelPatch. You can directly embed kpuser into your program.

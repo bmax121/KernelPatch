@@ -25,6 +25,9 @@
 /* Five-byte ftrace NOP at start_kernel, replaced by a call rel32. */
 #define CALL_PATCH_SIZE 5
 #define TRAMPOLINE_SIZE 16
+/* Space reserved behind the blob for its .bss and intra-payload gaps: the blob
+ * is NOBITS beyond .kp.data, so the relay must not land on it. */
+#define X86_PAYLOAD_RESERVE 0x8000
 
 static uint16_t get_le16(const void *ptr)
 {
@@ -131,12 +134,11 @@ static void temp_template(char *buf, size_t buf_size, const char *tag)
     snprintf(buf, buf_size, "%s/kptools-%s-XXXXXX", dir, tag);
 }
 
-static int gzip_compress(const uint8_t *src, size_t src_size, char **out, size_t *out_size)
+static int run_ext_gzip_compress(const uint8_t *src, size_t src_size, char **out, size_t *out_size, int sevenz_mx)
 {
-    /* Pipe through system gzip -9 -n because this WSA kernel's inflate
-       rejects deflate streams from any other compressor (including zlib). */
     char tmp_in[512];
     char tmp_out[512];
+    char tmp_gz[520];
     temp_template(tmp_in, sizeof(tmp_in), "gzin");
     temp_template(tmp_out, sizeof(tmp_out), "gzout");
 
@@ -167,20 +169,32 @@ static int gzip_compress(const uint8_t *src, size_t src_size, char **out, size_t
         close(fd);
     }
 
+    const char *read_path = tmp_out;
     char cmd[1152];
-    snprintf(cmd, sizeof(cmd), "gzip -9 -n -c '%s' > '%s'", tmp_in, tmp_out);
+    if (sevenz_mx > 0) {
+        snprintf(tmp_gz, sizeof(tmp_gz), "%s.gz", tmp_out);
+        unlink(tmp_gz);
+        snprintf(cmd, sizeof(cmd), "7z a -tgzip -mx=%d -bd '%s' '%s' >/dev/null 2>&1", sevenz_mx, tmp_gz, tmp_in);
+        read_path = tmp_gz;
+    } else {
+        snprintf(cmd, sizeof(cmd), "gzip -9 -n -c '%s' > '%s'", tmp_in, tmp_out);
+    }
+
     int rc = system(cmd);
     unlink(tmp_in);
     if (rc != 0) {
-        tools_loge("gzip -9 -n failed (rc=%d); the external gzip binary is required to repack a bzImage\n", rc);
+        if (sevenz_mx <= 0)
+            tools_loge("gzip -9 -n failed (rc=%d); the external gzip binary is required to repack a bzImage\n", rc);
         unlink(tmp_out);
+        if (sevenz_mx > 0) unlink(tmp_gz);
         return -1;
     }
 
     int file_len = 0;
     char *buf = NULL;
-    read_file(tmp_out, &buf, &file_len);
+    read_file(read_path, &buf, &file_len);
     unlink(tmp_out);
+    if (sevenz_mx > 0) unlink(tmp_gz);
     if (!buf || file_len <= 0) {
         tools_loge("gzip produced no output\n");
         free(buf);
@@ -192,10 +206,18 @@ static int gzip_compress(const uint8_t *src, size_t src_size, char **out, size_t
     return 0;
 }
 
+static int gzip_compress(const uint8_t *src, size_t src_size, char **out, size_t *out_size)
+{
+    return run_ext_gzip_compress(src, src_size, out, out_size, 0);
+}
+
+static int sevenz_gzip_compress(const uint8_t *src, size_t src_size, char **out, size_t *out_size, int mx)
+{
+    return run_ext_gzip_compress(src, src_size, out, out_size, mx);
+}
+
 /* In-process gzip, so a repack needs neither a temporary directory nor an
-   external binary.  On the kernels tested this also packs a few KiB tighter
-   than GNU gzip -9, which is often the difference between fitting the fixed
-   payload slot and not. */
+   external binary. */
 static int zlib_gzip_compress(const uint8_t *src, size_t src_size, char **out, size_t *out_size)
 {
     z_stream stream = { 0 };
@@ -401,6 +423,145 @@ static bool flat_range_ok(const x86_bzimage_t *image, uint64_t offset, uint64_t 
     return offset <= image->flat_size && size <= image->flat_size - offset;
 }
 
+/* Payload placement.
+ *
+ * The blob has to live in memory that is mapped executable, has file contents,
+ * is not part of a live section, and is never reclaimed.  A plain "largest zero
+ * run" search fails all of that: in this image it picks a hole inside
+ * .init.data, which free_initmem() releases and later reuses.
+ *
+ * Placement is therefore derived from the section table:
+ *
+ *   - every allocated section that has contents counts as occupied, so a gap can
+ *     never land inside one (including .init.data, which is why the init/exit
+ *     sections are NOT excluded from occupancy);
+ *   - a gap inside [__init_begin, __init_end) is rejected anyway, because that
+ *     whole span is freed after boot even where no section covers it — the
+ *     padding between .altinstr_aux and .init.data is exactly such a hole;
+ *   - the largest surviving gap that fits wins.
+ *
+ * Note that start_kernel itself lives in .init.text on x86, so "the segment that
+ * contains the call site" is the init segment: the blob has to be placed in a
+ * different, permanent segment.
+ */
+static uint64_t x86_section_end(const Elf64_Shdr *sh)
+{
+    return sh->sh_addr + sh->sh_size;
+}
+
+static int find_x86_payload_gap(const x86_bzimage_t *image, uint64_t need, uint64_t *gap_flat_offset,
+                                uint64_t *gap_size_out)
+{
+    Elf64_Ehdr *ehdr = (Elf64_Ehdr *)image->elf;
+    Elf64_Phdr *phdr = (Elf64_Phdr *)(image->elf + ehdr->e_phoff);
+
+    if (!ehdr->e_shoff || ehdr->e_shentsize != sizeof(Elf64_Shdr) || ehdr->e_shstrndx >= ehdr->e_shnum ||
+        ehdr->e_shoff > image->elf_size ||
+        (size_t)ehdr->e_shnum * sizeof(Elf64_Shdr) > image->elf_size - ehdr->e_shoff)
+        return -1;
+
+    Elf64_Shdr *shdr = (Elf64_Shdr *)(image->elf + ehdr->e_shoff);
+    Elf64_Shdr *strtab = &shdr[ehdr->e_shstrndx];
+    if (strtab->sh_offset > image->elf_size || strtab->sh_size > image->elf_size - strtab->sh_offset) return -1;
+    const char *names = image->elf + strtab->sh_offset;
+
+    /* Span that free_initmem() releases. */
+    uint64_t init_lo = UINT64_MAX;
+    uint64_t init_hi = 0;
+    for (int i = 0; i < ehdr->e_shnum; i++) {
+        if (!(shdr[i].sh_flags & SHF_ALLOC) || shdr[i].sh_name >= strtab->sh_size) continue;
+        const char *name = names + shdr[i].sh_name;
+        if (strncmp(name, ".init", 5) && strncmp(name, ".exit", 5)) continue;
+        if (!shdr[i].sh_size) continue;
+        if (shdr[i].sh_addr < init_lo) init_lo = shdr[i].sh_addr;
+        if (x86_section_end(&shdr[i]) > init_hi) init_hi = x86_section_end(&shdr[i]);
+    }
+
+    typedef struct
+    {
+        uint64_t start;
+        uint64_t end;
+    } range_t;
+    range_t *ranges = calloc((size_t)ehdr->e_shnum, sizeof(*ranges));
+    if (!ranges) return -1;
+    int nranges;
+
+    uint64_t best_flat = 0;
+    uint64_t best_size = 0;
+
+    for (int pass = 0; pass < 2; pass++) {
+        for (int p = 0; p < ehdr->e_phnum; p++) {
+            if (phdr[p].p_type != PT_LOAD || !(phdr[p].p_flags & PF_X) || !phdr[p].p_filesz) continue;
+            uint64_t seg_flat = phdr[p].p_paddr - image->phys_base;
+            uint64_t seg_va = phdr[p].p_vaddr;
+            uint64_t seg_end = seg_flat + phdr[p].p_filesz;
+            if (!flat_range_ok(image, seg_flat, phdr[p].p_filesz)) continue;
+
+            /* Pass 0 skips segments that touch the reclaimed span entirely: a
+             * permanent .text is always preferable to a hole in init memory. */
+            if (pass == 0 && init_hi > init_lo && seg_va + phdr[p].p_filesz > init_lo && seg_va < init_hi) continue;
+
+            nranges = 0;
+            int has_init_section = 0;
+            for (int i = 0; i < ehdr->e_shnum; i++) {
+                if (!(shdr[i].sh_flags & SHF_ALLOC) || !shdr[i].sh_size || shdr[i].sh_type == SHT_NOBITS) continue;
+                if (shdr[i].sh_name >= strtab->sh_size) continue;
+                const char *name = names + shdr[i].sh_name;
+                if (!strncmp(name, ".init", 5) || !strncmp(name, ".exit", 5)) has_init_section = 1;
+
+                uint64_t va = shdr[i].sh_addr;
+                if (va < seg_va || va >= seg_va + phdr[p].p_filesz) continue;
+
+                uint64_t s = seg_flat + (va - seg_va);
+                uint64_t e = s + shdr[i].sh_size;
+                if (e > seg_end) e = seg_end;
+                if (e <= s) continue;
+                ranges[nranges].start = s;
+                ranges[nranges].end = e;
+                nranges++;
+            }
+            if (pass == 0 && has_init_section) continue;
+
+            for (int i = 1; i < nranges; i++) {
+                range_t key = ranges[i];
+                int j = i - 1;
+                while (j >= 0 && ranges[j].start > key.start) {
+                    ranges[j + 1] = ranges[j];
+                    j--;
+                }
+                ranges[j + 1] = key;
+            }
+
+            uint64_t cursor = seg_flat;
+            for (int i = 0; i <= nranges; i++) {
+                uint64_t gap_end = i < nranges ? ranges[i].start : seg_end;
+                if (gap_end > cursor) {
+                    uint64_t size = gap_end - cursor;
+                    if (size >= need && size > best_size) {
+                        /* Reject holes that fall inside the reclaimed span even
+                         * when no section covers them. */
+                        uint64_t gap_va = seg_va + (cursor - seg_flat);
+                        uint64_t gap_va_end = gap_va + size;
+                        int in_init = init_hi > init_lo && gap_va_end > init_lo && gap_va < init_hi;
+                        if (!in_init) {
+                            best_flat = cursor;
+                            best_size = size;
+                        }
+                    }
+                }
+                if (i < nranges && ranges[i].end > cursor) cursor = ranges[i].end;
+            }
+        }
+        if (best_size) break;
+    }
+
+    free(ranges);
+    if (!best_size) return -1;
+    *gap_flat_offset = best_flat;
+    *gap_size_out = best_size;
+    return 0;
+}
+
 int inject_x86_kpimg(x86_bzimage_t *image, void *kpimg, size_t kpimg_size)
 {
     static const uint8_t ftrace_nop[CALL_PATCH_SIZE] = { 0x0f, 0x1f, 0x44, 0x00, 0x00 };
@@ -435,47 +596,29 @@ int inject_x86_kpimg(x86_bzimage_t *image, void *kpimg, size_t kpimg_size)
         return -1;
     }
 
-    Elf64_Ehdr *ehdr = (Elf64_Ehdr *)image->elf;
-    Elf64_Phdr *phdr = (Elf64_Phdr *)(image->elf + ehdr->e_phoff);
-    Elf64_Phdr *payload_segment = NULL;
-    int payload_segment_index = -1;
-    uint64_t payload_segment_offset = 0;
-    uint64_t kpimg_segment_offset = 0;
-    uint64_t payload_run_size = UINT64_MAX;
-    for (int i = 0; i < ehdr->e_phnum; i++) {
-        if (phdr[i].p_type != PT_LOAD || !(phdr[i].p_flags & PF_X)) continue;
-        uint64_t segment_flat_offset = phdr[i].p_paddr - image->phys_base;
-        if (segment_flat_offset > image->flat_size || phdr[i].p_filesz > image->flat_size - segment_flat_offset)
-            continue;
-
-        uint8_t *segment = (uint8_t *)image->flat + segment_flat_offset;
-        uint64_t run_start = 0;
-        for (uint64_t pos = 0; pos < phdr[i].p_filesz; pos++) {
-            if (!segment[pos]) {
-                if (pos == 0 || segment[pos - 1]) run_start = pos;
-                uint64_t payload_offset = (run_start + 15) & ~15ull;
-                uint64_t trampoline_offset = (payload_offset + runtime_size + 15) & ~15ull;
-                if (trampoline_offset > pos || TRAMPOLINE_SIZE > pos - trampoline_offset + 1) continue;
-                if (pos - run_start + 1 >= payload_run_size) continue;
-                payload_segment = &phdr[i];
-                payload_segment_index = i;
-                kpimg_segment_offset = payload_offset;
-                payload_segment_offset = trampoline_offset;
-                payload_run_size = pos - run_start + 1;
-            }
-        }
-    }
-    if (!payload_segment) {
-        tools_loge("x86 executable segment has no room for kpimg\n");
+    if (runtime_size > X86_PAYLOAD_RESERVE - 0x4800) {
+        tools_loge("x86 kpimg exceeds reserved payload+bss window: 0x%zx (max 0x%x)\n", runtime_size,
+                   X86_PAYLOAD_RESERVE - 0x4800);
         return -1;
     }
 
-    uint64_t trampoline_phys = payload_segment->p_paddr + payload_segment_offset;
-    uint64_t trampoline_flat_offset = trampoline_phys - image->phys_base;
-    if (!flat_range_ok(image, trampoline_flat_offset, TRAMPOLINE_SIZE)) return -1;
-    uint64_t payload_phys = payload_segment->p_paddr + kpimg_segment_offset;
-    uint64_t payload_flat_offset = payload_phys - image->phys_base;
-    if (!flat_range_ok(image, payload_flat_offset, runtime_size)) return -1;
+    /* Placement: the largest permanent gap with file contents, and the relay
+     * immediately after the blob. */
+    uint64_t payload_flat_offset = 0;
+    uint64_t gap_size = 0;
+    if (find_x86_payload_gap(image, X86_PAYLOAD_RESERVE + TRAMPOLINE_SIZE, &payload_flat_offset, &gap_size)) {
+        tools_loge("no permanent executable gap for kpimg (need 0x%zx)\n", (size_t)(X86_PAYLOAD_RESERVE + TRAMPOLINE_SIZE));
+        return -1;
+    }
+    uint64_t trampoline_flat_offset = payload_flat_offset + X86_PAYLOAD_RESERVE;
+    if (!flat_range_ok(image, payload_flat_offset, runtime_size) ||
+        !flat_range_ok(image, trampoline_flat_offset, TRAMPOLINE_SIZE)) {
+        tools_loge("x86 payload gap is out of range\n");
+        return -1;
+    }
+
+    uint64_t payload_phys = image->phys_base + payload_flat_offset;
+    uint64_t trampoline_phys = image->phys_base + trampoline_flat_offset;
 
     uint64_t call_site_va = 0;
     uint64_t trampoline_va = 0;
@@ -493,15 +636,15 @@ int inject_x86_kpimg(x86_bzimage_t *image, void *kpimg, size_t kpimg_size)
          paging_init_offset flat offset of the 16-byte trampoline
          map_offset         flat offset of the patched start_kernel call site   */
     setup_preset_t *setup = &preset->setup;
-    setup->kimg_size = payload_segment->p_filesz;
+    setup->kimg_size = gap_size;
     setup->kpimg_size = kpimg_size;
-    setup->kernel_size = payload_segment->p_memsz;
+    setup->kernel_size = gap_size;
     setup->page_shift = 12;
     setup->setup_offset = payload_flat_offset;
     setup->start_offset = start_kernel_offset;
     setup->extra_size = image->payload_size;
     setup->map_offset = start_kernel_offset;
-    setup->map_max_size = payload_segment_index;
+    setup->map_max_size = 0;
     setup->paging_init_offset = trampoline_flat_offset;
     memcpy(setup->header_backup, call_site, HDR_BACKUP_SIZE);
 
@@ -521,16 +664,11 @@ int inject_x86_kpimg(x86_bzimage_t *image, void *kpimg, size_t kpimg_size)
         setup->patch_config.printk = printk_offset;
     }
 
+    /* Keep both start_kernel->trampoline and trampoline->payload_entry strictly
+     * PC-relative so the kernel boots both with nokaslr and under KASLR. */
     uint8_t *trampoline = (uint8_t *)image->flat + trampoline_flat_offset;
-    trampoline[0] = 0x50; /* push rax */
-    trampoline[1] = 0x48;
-    trampoline[2] = 0xb8; /* movabs rax, in-kernel kpimg entry */
-    for (int i = 0; i < 8; i++) trampoline[3 + i] = (uint8_t)(payload_entry >> (8 * i));
-    trampoline[11] = 0xff;
-    trampoline[12] = 0xd0; /* call rax */
-    trampoline[13] = 0x58; /* pop rax */
-    trampoline[14] = 0xc3; /* ret */
-    trampoline[15] = 0x90;
+    memset(trampoline, 0x90, TRAMPOLINE_SIZE);
+    if (put_rel32(trampoline, 0xe9, trampoline_va, payload_entry)) return -1;
     if (put_rel32(call_site, 0xe8, call_site_va, trampoline_va)) return -1;
 
     /* Written last so that every setup_preset_t field above lands in the image. */
@@ -538,7 +676,7 @@ int inject_x86_kpimg(x86_bzimage_t *image, void *kpimg, size_t kpimg_size)
 
     tools_logi("x86 kpimg injected: segment %d, section %s, start_kernel 0x%llx, trampoline 0x%llx, payload 0x%llx+0x%zx, "
                "entry 0x%llx, kallsyms_lookup_name 0x%llx, printk 0x%llx\n",
-               payload_segment_index, flat_offset_section_name(image, payload_flat_offset),
+               0, flat_offset_section_name(image, payload_flat_offset),
                (unsigned long long)call_site_va, (unsigned long long)trampoline_phys,
                (unsigned long long)payload_phys, runtime_size, (unsigned long long)payload_entry,
                (unsigned long long)setup->kallsyms_lookup_name_offset,
@@ -600,37 +738,66 @@ int write_x86_bzimage(x86_bzimage_t *image, const char *path)
 {
     if (sync_x86_flat_to_elf(image)) return -1;
 
-    /* The payload slot cannot grow: in a bzImage the compressed kernel sits
-       inside the decompressor stub, with only a handful of spare bytes behind
-       it.  GNU gzip -9 reproduces the vendor payload byte for byte, so try it
-       first and fall back to zlib, which usually packs tighter, when the
-       injected image no longer fits. */
-    char *payload = 0;
-    size_t payload_size = 0;
-    const char *backend = "gzip -9";
-    if (gzip_compress((uint8_t *)image->elf, image->elf_size, &payload, &payload_size)) {
-        payload = 0;
-        payload_size = 0;
+    /* The payload slot cannot shift the suffix forward because head_64.S before
+     * input_data holds hardcoded PC-relative offsets into suffix/.bss, and
+     * startup_64 only copies _edata bytes before decompressing vmlinux in-place
+     * from z_extract_offset.  Prefer gzip -9 or zlib first; if neither fits,
+     * try 7z -mx=5 before higher levels because over-shrinking the stream can
+     * let nokaslr in-place decompression overtake unread input at z_extract_offset. */
+    char *gzip_payload = 0;
+    size_t gzip_size = 0;
+    char *zlib_payload = 0;
+    size_t zlib_size = 0;
+
+    if (gzip_compress((uint8_t *)image->elf, image->elf_size, &gzip_payload, &gzip_size)) gzip_size = 0;
+    if (zlib_gzip_compress((uint8_t *)image->elf, image->elf_size, &zlib_payload, &zlib_size)) zlib_size = 0;
+    tools_logi("x86 payload compressed: gzip -9 0x%zx, zlib 0x%zx (slot 0x%zx)\n", gzip_size, zlib_size,
+               image->payload_size);
+
+    char *payload;
+    size_t payload_size;
+    if (!gzip_size && !zlib_size) {
+        tools_loge("cannot compress the x86 kernel image\n");
+        return -1;
     }
-    tools_logi("x86 payload compressed with %s: 0x%zx (slot 0x%zx)\n", backend, payload_size, image->payload_size);
-    if (!payload || payload_size > image->payload_size) {
-        size_t gzip_size = payload_size;
-        free(payload);
-        payload = 0;
-        payload_size = 0;
-        backend = "zlib";
-        if (zlib_gzip_compress((uint8_t *)image->elf, image->elf_size, &payload, &payload_size)) return -1;
-        tools_logi("x86 payload compressed with %s: 0x%zx (slot 0x%zx)\n", backend, payload_size,
-                   image->payload_size);
-        if (payload_size > image->payload_size) {
-            tools_loge("x86 payload does not fit the fixed bzImage slot: gzip 0x%zx, zlib 0x%zx, slot 0x%zx\n",
-                       gzip_size, payload_size, image->payload_size);
-            free(payload);
-            return -1;
+    if (!gzip_size || (zlib_size && zlib_size < gzip_size)) {
+        payload = zlib_payload;
+        payload_size = zlib_size;
+        free(gzip_payload);
+    } else {
+        payload = gzip_payload;
+        payload_size = gzip_size;
+        free(zlib_payload);
+    }
+
+    if (payload_size > image->payload_size) {
+        static const int mx_levels[] = { 5, 7, 9 };
+        for (size_t i = 0; i < sizeof(mx_levels) / sizeof(mx_levels[0]); i++) {
+            char *sz_payload = NULL;
+            size_t sz_size = 0;
+            if (sevenz_gzip_compress((uint8_t *)image->elf, image->elf_size, &sz_payload, &sz_size, mx_levels[i]))
+                continue;
+            tools_logi("x86 payload compressed: 7z -mx=%d 0x%zx (slot 0x%zx)\n", mx_levels[i], sz_size,
+                       image->payload_size);
+            if (sz_size < payload_size) {
+                free(payload);
+                payload = sz_payload;
+                payload_size = sz_size;
+            } else {
+                free(sz_payload);
+            }
+            if (payload_size <= image->payload_size) break;
         }
-        tools_logw("x86 payload was packed with zlib rather than GNU gzip; verify that this kernel boots\n");
     }
-    if (gzip_pad_to_size(&payload, &payload_size, image->payload_size)) {
+
+    if (payload_size > image->payload_size) {
+        tools_loge("x86 payload does not fit the bzImage slot: best 0x%zx, slot 0x%zx (over by 0x%zx)\n", payload_size,
+                   image->payload_size, payload_size - image->payload_size);
+        free(payload);
+        return -1;
+    }
+    /* Pad up to the slot so the stream behind it starts at the same offset. */
+    if (payload_size < image->payload_size && gzip_pad_to_size(&payload, &payload_size, image->payload_size)) {
         free(payload);
         return -1;
     }

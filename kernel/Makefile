@@ -22,18 +22,21 @@ OBJCOPY = $(TARGET_COMPILE)objcopy
 X86_CC ?= gcc
 X86_LD ?= ld
 X86_OBJCOPY ?= objcopy
+# Object files are per-arch; keep the x86 tree out of the way so switching
+# between the two builds never reuses a foreign object.
+X86_OBJDIR := .x86obj
 
 CFLAGS += -Wall -fno-builtin -std=gnu11 -nostdinc -mgeneral-regs-only -ffixed-x18
 CFLAGS += -g
 
-# kpimg-x86 links at 0 and runs from wherever it was injected, and the linker
-# script keeps no relocations, so every reference has to be RIP-relative.
-# -fno-pic would emit R_X86_64_32 for a plain &symbol, baking in the link-time
-# address; -fpic with hidden visibility gives a lea (%rip) and an empty GOT.
-X86_CFLAGS := -Wall -Wextra -fno-builtin -fpic -fvisibility=hidden -fno-stack-protector
-X86_CFLAGS += -fcf-protection=none -m64 -mno-red-zone
-X86_CFLAGS += -mgeneral-regs-only -std=gnu11 -nostdinc -Os
-X86_CFLAGS += -DCONFIG_X86_64 -DDEBUG
+X86_CFLAGS := -Wall -Wextra -Wno-unused-parameter -fno-builtin -fpie -fvisibility=hidden
+X86_CFLAGS += -fno-stack-protector -fcf-protection=none -m64 -mno-red-zone
+X86_CFLAGS += -mgeneral-regs-only -ffixed-r11 -std=gnu11 -nostdinc -Oz
+# One function/data item per section so --gc-sections can drop the parts of the
+# shared helpers this port never calls; the payload has to fit the fixed bzImage
+# slot and the unused half of baselib is the largest single contributor.
+X86_CFLAGS += -ffunction-sections -fdata-sections
+X86_CFLAGS += -DCONFIG_X86_64
 
 ifdef DEBUG
 	CFLAGS += -DDEBUG -DMAP_DEBUG -g
@@ -47,7 +50,7 @@ endif
 
 INCLUDE := -I. -Iinclude -Ipatch/include -Ilinux -Ilinux/include -Ilinux/arch/arm64/include -Ilinux/tools/arch/arm64/include
 
-X86_INCLUDE := -I. -Iinclude -Ipatch/include -Ilinux/include -Ilinux/include/uapi/asm-generic -Ilinux/tools/arch/arm64/include
+X86_INCLUDE := -I. -Iinclude -Ix86 -Ipatch/include -Ilinux/include -Ilinux/include/uapi/asm-generic -Ilinux/tools/arch/arm64/include
 
 BASE_SRCS += base/setup.c
 BASE_SRCS += base/setup1.S
@@ -82,11 +85,28 @@ SRCS += $(LINUX_SRCS)
 OBJS := $(SRCS:.c=.o)
 OBJS := $(OBJS:.S=.o)
 
-X86_OBJS := x86/setup.x86.o x86/entry.x86.o x86/x86_start.x86.o
+# ---- x86 payload ---------------------------------------------------------
+# Only the architecture-independent helpers are shared with arm64; the hook
+# engine, the hotpatch primitive and the bootstrap are x86-specific, while
+# base/*.c files that are portable are compiled from the same sources.
 
-# Shared C sources compiled with the x86 toolchain
-# hmem.c depends on hook.h (ARM64 — skip for now)
+X86_SRCS := \
+	x86/setup.c \
+	x86/x86_start.c \
+	x86/x86_runtime.c \
+	x86/x86_insn.c \
+	x86/x86_hook.c \
+	x86/x86_hotpatch.c \
+	base/baselib.c \
+	base/sha256.c \
+	base/hmem.c
 
+
+X86_ASM := \
+	x86/entry.S
+
+X86_OBJS := $(patsubst %.c,$(X86_OBJDIR)/%.o,$(X86_SRCS:.S=.o)) \
+            $(patsubst %.S,$(X86_OBJDIR)/%.o,$(X86_ASM))
 
 all: hdr ${TARGET} ${X86_TARGET}
 
@@ -100,24 +120,15 @@ ${X86_TARGET}: ${X86_TARGET}.elf
 	${X86_OBJCOPY} -O binary -S $^ $@
 
 ${X86_TARGET}.elf: ${X86_OBJS} kpimg-x86.lds
-	${X86_LD} -m elf_x86_64 -nostdlib -static -no-pie -Tkpimg-x86.lds -o $@ ${X86_OBJS}
+	${X86_LD} -m elf_x86_64 -nostdlib -static -no-pie --no-relax --gc-sections -Tkpimg-x86.lds -o $@ ${X86_OBJS}
 
-x86/%.x86.o: x86/%.c
-	${X86_CC} $(X86_CFLAGS) -Iinclude -I. -c -O2 -o $@ $<
+$(X86_OBJDIR)/%.o: %.c
+	@mkdir -p $(dir $@)
+	${X86_CC} $(X86_CFLAGS) $(X86_INCLUDE) -c -o $@ $<
 
-x86/%.x86.o: x86/%.S
-	${X86_CC} $(X86_CFLAGS) -Iinclude -I. -c -o $@ $<
-
-%.x86.o: %.c
-	${X86_CC} $(X86_CFLAGS) $(X86_INCLUDE) -c -O2 -o $@ $<
-
-# puff needs INFLATE_ALLOW_INVALID_DISTANCE for the x86 build too
-base/puff/puff.x86.o: base/puff/puff.c
-	${X86_CC} $(X86_CFLAGS) $(X86_INCLUDE) -c -O2 -DINFLATE_ALLOW_INVALID_DISTANCE_TOOFAR_ARRR -o $@ $<
-
-# sha256 with -O0 to prevent compiler optimizations breaking crypto
-base/sha256.x86.o: base/sha256.c
-	${X86_CC} $(X86_CFLAGS) $(X86_INCLUDE) -c -O0 -o $@ $<
+$(X86_OBJDIR)/%.o: %.S
+	@mkdir -p $(dir $@)
+	${X86_CC} $(X86_CFLAGS) $(X86_INCLUDE) -c -o $@ $<
 
 %.o: %.c
 	${CC} $(CFLAGS) $(INCLUDE) -c -O2 -o $@ $<
@@ -141,5 +152,5 @@ x86: hdr ${X86_TARGET}
 
 .PHONY: clean
 clean:
-	rm -rf kpimg kpimg.elf kpimg-x86 kpimg-x86.elf
+	rm -rf kpimg kpimg.elf kpimg-x86 kpimg-x86.elf $(X86_OBJDIR)
 	find . -name '*.o' | xargs rm -f
