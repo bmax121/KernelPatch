@@ -158,7 +158,21 @@ static int32_t get_map_anchor_offset(kallsym_t *kallsym, char *img_buf, int imgl
 }
 
 // todo
-void select_map_area(kallsym_t *kallsym, char *image_buf, int imglen, int32_t *map_start, int32_t *max_size, bool is_gki)
+struct map_pac_boundary
+{
+    int32_t hole_end;
+    int32_t symbol_end;
+};
+
+static int32_t map_pac_boundary_cb(int32_t index, char type, const char *symbol, int32_t offset, void *userdata)
+{
+    struct map_pac_boundary *range = (struct map_pac_boundary *)userdata;
+    if (type != 't' && type != 'T' && type != 'w' && type != 'W') return 0;
+    if (offset >= range->hole_end && offset < range->symbol_end) range->symbol_end = offset;
+    return 0;
+}
+
+int32_t select_map_area(kallsym_t *kallsym, char *image_buf, int imglen, int32_t *map_start, int32_t *max_size, bool is_gki)
 {
     const char *selected = 0;
     int32_t addr = get_map_anchor_offset(kallsym, image_buf, imglen, &selected);
@@ -182,66 +196,50 @@ void select_map_area(kallsym_t *kallsym, char *image_buf, int imglen, int32_t *m
         // For non-GKI kernels, we can directly use the area starting from a cold text symbol for mapping.
         *map_start = align_ceil(addr, 16);
         *max_size = hole_size;
-        return;
+        return *map_start;
     }
     *map_start = align_floor(addr, 16);
     *max_size = hole_size;
 
 #define NOP 0xD503201F
 #define BTI_C 0xD503245F
-#define PAC 0xd503233f
-#define AUT 0xd50323bf
 #define PAC_MASK 0xFFFFFD1F
 #define PAC_PATTERN 0xD503211F
 
-    uint32_t pos = 0;
+    if (hole_size <= 0 || *map_start > imglen - hole_size || (addr & 3)) {
+        tools_loge_exit("map hole exceeds kernel image\n");
+    }
+    /* A map hole may end inside a function. Complete the same symbol's
+     * rewrite, not a guessed PAC/AUT pair: noreturn functions and multiple
+     * epilogues invalidate a global instruction-count parity check.
+     * A symbol starting exactly at hole_end belongs to the next function
+     * and must remain untouched. Do not enlarge the backed-up map hole. */
+    struct map_pac_boundary range = { *map_start + hole_size, imglen };
+    on_each_symbol(kallsym, image_buf, &range, map_pac_boundary_cb);
+    if (range.symbol_end == imglen || (range.symbol_end & 3)) {
+        tools_loge_exit("no bounded text symbol end for map PAC rewrite\n");
+    }
+
     uint32_t count = 0;
-    uint32_t asmbit = sizeof(uint32_t);
-    bool is_first_pac = false;
-    for (uint32_t i = 0; i < *max_size; i += asmbit) {
-        uint32_t insn = *(uint32_t *)(image_buf + addr + i);
-        if (!is_first_pac && insn == PAC && i < asmbit * 5) {
-            is_first_pac = true;
-        }
-        if ((insn & 0xFFFFFD1F) == 0xD503211F) {
-            pos = i;
+    for (int32_t offset = addr; offset + (int32_t)sizeof(uint32_t) <= range.symbol_end; offset += sizeof(uint32_t)) {
+        uint32_t insn;
+        memcpy(&insn, image_buf + offset, sizeof(insn));
+        insn = u32le(insn);
+        if ((insn & PAC_MASK) == PAC_PATTERN) {
             count++;
             /* PACIASP/PACIBSP also act as BTI landing pads. Keep a landing
              * pad after disabling signing; authentication becomes NOP. */
-            *(uint32_t *)(image_buf + addr + pos) =
-                (insn == 0xD503233F || insn == 0xD503237F) ? BTI_C : NOP;
+            insn = u32le((insn == 0xD503233F || insn == 0xD503237F) ? BTI_C : NOP);
+            memcpy(image_buf + offset, &insn, sizeof(insn));
         }
     }
-
-    if (!is_first_pac) {
-        tools_logi("no first pac instruction found \n");
-    }
-
-    if (count % 2 != 0) {
-        tools_logi("pac verify not pair  pos: %x  count: %d\n", pos, count);
-
-        uint32_t second_pos = 0;
-        for (uint32_t j = *max_size; j < *max_size * 2; j += asmbit) {
-            uint32_t insn = *(uint32_t *)(image_buf + addr + j);
-            if ((insn & 0xFFFFFD1F) == 0xD503211F) {
-                second_pos = j;
-                break;
-            }
-        }
-        tools_logi("second_pos: %x \n", second_pos);
-        if (second_pos) {
-            uint32_t insn = *(uint32_t *)(image_buf + addr + second_pos);
-            *(uint32_t *)(image_buf + addr + second_pos) =
-                (insn == 0xD503233F || insn == 0xD503237F) ? BTI_C : NOP;
-        }
-    }
+    tools_logi("rewrote %u PAC hints through text symbol boundary: 0x%08x\n", count, range.symbol_end);
 
 #undef NOP
 #undef BTI_C
-#undef PAC
-#undef AUT
 #undef PAC_MASK
 #undef PAC_PATTERN
+    return range.symbol_end;
 }
 
 int fillin_map_symbol(kallsym_t *kallsym, char *img_buf, map_symbol_t *symbol, int32_t target_is_be)

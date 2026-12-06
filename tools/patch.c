@@ -813,14 +813,14 @@ int patch_update_img_buf(const char *kimg, int kimg_len, const char *kpimg_path,
     setup->extra_size = extra_size;
 
     int map_start, map_max_size;
-    select_map_area(&kallsym, kallsym_kimg, pimg.ori_kimg_len, &map_start, &map_max_size, is_gki);
+    int32_t pac_end = select_map_area(&kallsym, kallsym_kimg, pimg.ori_kimg_len, &map_start, &map_max_size, is_gki);
     setup->map_offset = map_start;
     setup->map_max_size = map_max_size;
     tools_logi("map_start: 0x%x, max_size: 0x%x\n", map_start, map_max_size);
 
     int sync_start = map_start;
-    int sync_size = map_max_size * 2;
-    if (sync_start + sync_size > ori_kimg_len) {
+    int sync_size = pac_end > sync_start ? pac_end - sync_start : 0;
+    if (sync_size > ori_kimg_len - sync_start) {
         sync_size = ori_kimg_len - sync_start;
     }
     if (sync_size > 0) {
