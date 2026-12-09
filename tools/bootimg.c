@@ -1025,26 +1025,128 @@ static int write_zero_bytes(FILE *fp, long count)
     return 0;
 }
 
+static int probe_bootimg_avb(const char *path, int *has_avb_out, avb_algo_t *orig_algo_out)
+{
+    *has_avb_out = 0;
+    *orig_algo_out = AVB_ALGO_AUTO;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return -1;
+    }
+    long total = ftell(fp);
+    struct avb_footer ft;
+    if (total >= (long)sizeof(ft) &&
+        fseek(fp, total - (long)sizeof(ft), SEEK_SET) == 0 &&
+        fread(&ft, sizeof(ft), 1, fp) == 1 &&
+        memcmp(ft.magic, AVB_FOOTER_MAGIC, 4) == 0) {
+        *has_avb_out = 1;
+        uint64_t vb_off = avb_read_be64(ft.vbmeta_offset);
+        uint64_t vb_sz = avb_read_be64(ft.vbmeta_size);
+        uint8_t hdr32[32];
+        if (vb_sz >= AVB_VBMETA_MIN_SIZE &&
+            vb_off + 32 <= (uint64_t)(total - (long)sizeof(ft)) &&
+            fseek(fp, (long)vb_off, SEEK_SET) == 0 &&
+            fread(hdr32, 1, sizeof(hdr32), fp) == sizeof(hdr32) &&
+            memcmp(hdr32, "AVB0", 4) == 0) {
+            uint32_t a = ((uint32_t)hdr32[28] << 24) | ((uint32_t)hdr32[29] << 16) |
+                         ((uint32_t)hdr32[30] << 8) | (uint32_t)hdr32[31];
+            *orig_algo_out = (avb_algo_t)a;
+        }
+    }
+    fclose(fp);
+    return 0;
+}
+
+/* Resolve effective signing mode from orig_boot_path + sign_opts:
+ *   - Explicit --avb-*        -> AVB 2.0
+ *   - Explicit --sign-v1      -> BootSignature v1
+ *   - Otherwise (-c/-k given) -> follow original boot.img (AVB 2.0 if it has AVBf, else BootSignature v1) */
+static int load_effective_signer(const char *orig_boot_path,
+                                 const bootsign_opts_t *sign_opts,
+                                 bootsign_material_t **out_v1,
+                                 avbsign_key_t **out_avb,
+                                 avbsign_opts_t *out_avb_opts)
+{
+    *out_v1 = NULL;
+    *out_avb = NULL;
+    memset(out_avb_opts, 0, sizeof(*out_avb_opts));
+    out_avb_opts->algo = AVB_ALGO_AUTO;
+    if (!sign_opts) return 0;
+
+    int want_any = (sign_opts->avb_sign || sign_opts->force_v1 || sign_opts->cert_path || sign_opts->key_path);
+    if (!want_any) return 0;
+    if (sign_opts->avb_sign && sign_opts->force_v1) {
+        tools_loge("cannot combine --sign-v1 with AVB 2.0 (--avb-*)\n");
+        return -1;
+    }
+
+    int orig_has_avb = 0;
+    avb_algo_t orig_avb_algo = AVB_ALGO_AUTO;
+    if (probe_bootimg_avb(orig_boot_path, &orig_has_avb, &orig_avb_algo) != 0) {
+        tools_loge("Cannot open original boot image: %s\n", orig_boot_path);
+        return -1;
+    }
+
+    int use_avb = 0;
+    if (sign_opts->avb_sign) {
+        use_avb = 1;
+    } else if (sign_opts->force_v1) {
+        use_avb = 0;
+    } else if (orig_has_avb) {
+        use_avb = 1;
+        tools_logi("Original boot image uses AVB 2.0 (%s): following original format for re-signing\n",
+                   orig_avb_algo == AVB_ALGO_AUTO ? "AVB0" : avbsign_algo_name(orig_avb_algo));
+    } else {
+        use_avb = 0;
+        tools_logi("Original boot image has no AVB 2.0 footer: signing with BootSignature v1\n");
+    }
+
+    if (use_avb) {
+        *out_avb_opts = sign_opts->avb;
+        if (!out_avb_opts->key_path && sign_opts->key_path) {
+            out_avb_opts->key_path = sign_opts->key_path;
+        }
+        if (!out_avb_opts->partition_name && sign_opts->target_name) {
+            out_avb_opts->partition_name = sign_opts->target_name;
+        }
+        if (sign_opts->cert_path) {
+            tools_logi("AVB 2.0 re-signing uses private key directly (pass --sign-v1 to replace AVB 2.0 with BootSignature v1)\n");
+        }
+        return avbsign_load_key(out_avb_opts, orig_avb_algo, out_avb);
+    }
+
+    if (!sign_opts->cert_path || !sign_opts->key_path) {
+        tools_loge("BootSignature v1 signing requires both -c/--cert and --key\n");
+        return -1;
+    }
+    return bootsign_load(sign_opts, out_v1);
+}
+
 int repack_bootimg_mem_signed(const char *orig_boot_path,
                               const uint8_t *new_kernel, uint32_t new_kernel_size,
                               const char *out_boot_path,
                               const bootsign_opts_t *sign_opts) {
     tools_logi(" Starting automatic repack...\n");
 
+    if (!new_kernel || new_kernel_size == 0) {
+        tools_loge("repack requires a non-empty kernel image\n");
+        return -1;
+    }
+
     bootsign_material_t *sign_mat = NULL;
-    if (sign_opts && (sign_opts->cert_path || sign_opts->key_path)) {
-        if (!sign_opts->cert_path || !sign_opts->key_path) {
-            tools_loge("signing requires both --cert and --key\n");
-            return -1;
-        }
-        if (bootsign_load(sign_opts, &sign_mat) != 0) {
-            return -1;
-        }
+    avbsign_key_t *avb_key = NULL;
+    avbsign_opts_t eff_avb_opts;
+    uint8_t *orig_vbmeta = NULL;
+    if (load_effective_signer(orig_boot_path, sign_opts, &sign_mat, &avb_key, &eff_avb_opts) != 0) {
+        return -1;
     }
 
     FILE *f_orig = fopen(orig_boot_path, "rb");
     if (!f_orig) {
         bootsign_free(sign_mat);
+        avbsign_free_key(avb_key);
         return -1;
     }
 
@@ -1057,6 +1159,7 @@ int repack_bootimg_mem_signed(const char *orig_boot_path,
         tools_logi("Not a valid Android Boot Image.\n");
         fclose(f_orig);
         bootsign_free(sign_mat);
+        avbsign_free_key(avb_key);
         return -2;
     }
 
@@ -1092,101 +1195,117 @@ int repack_bootimg_mem_signed(const char *orig_boot_path,
     fseek(f_orig, page_size, SEEK_SET);
     fread(old_k_full, 1, hdr.kernel_size, f_orig);
 
-
-    compress_head k_head;
-    memcpy(&k_head, old_k_full, sizeof(k_head));
-    int method = detect_compress_method(k_head);
-
-    //  DTB (v1/v2)
     uint8_t *extracted_dtb = NULL;
     uint32_t dtb_size = 0;
-    if (header_ver < 3) {
-        int dtb_off = find_dtb_offset(old_k_full, hdr.kernel_size);
-        if (dtb_off > 0) {
-            dtb_size = hdr.kernel_size - dtb_off;
-            extracted_dtb = malloc(dtb_size);
-            memcpy(extracted_dtb, old_k_full + dtb_off, dtb_size);
-            tools_logi("Detected DTB appended to kernel. Size: %u\n", dtb_size);
-        }
-    }
-    free(old_k_full);
-
-    uint8_t *raw_k_buf = (uint8_t *)new_kernel;
-    uint32_t raw_k_size = new_kernel_size;
-
-    uint8_t *final_k_buf = raw_k_buf;
-    uint32_t final_k_size = raw_k_size;
+    uint8_t *final_k_buf = NULL;
+    uint32_t final_k_size = 0;
     uint8_t *compressed_buf = NULL;
 
-    if (method == 1) {
-        tools_logi("Compressing new kernel with GZIP...\n");
-        if (compress_gzip(raw_k_buf, raw_k_size, &compressed_buf, &final_k_size) == 0) {
-            final_k_buf = compressed_buf;
-        }
-    }
-    if (method == 2) {
-        tools_logi("Compressing new kernel with LZ4...\n");
-        if (compress_lz4(raw_k_buf, raw_k_size, &compressed_buf, &final_k_size, k_head) == 0) {
-            final_k_buf = compressed_buf;
-        }
-    }
-    if (method == 3) {
-        tools_logi("Compressing new kernel with LZ4 Legacy...\n");
-        if (compress_lz4_le(raw_k_buf, raw_k_size, &compressed_buf, &final_k_size, k_head) == 0) {
-            final_k_buf = compressed_buf;
-        }
-    }
-    if (method == 4) {
-        tools_logi(" Kernel uses zstd, we have not supported it yet, please report to dev\n");
-        if (extracted_dtb) free(extracted_dtb);
-        fclose(f_orig);
-        bootsign_free(sign_mat);
-        return -1;
-    }
+    if (!new_kernel) {
+        /* Re-sign existing boot image without modifying the kernel payload */
+        tools_logi("Reusing original kernel (%u bytes) without recompression\n", hdr.kernel_size);
+        compressed_buf = old_k_full;
+        final_k_buf = old_k_full;
+        final_k_size = hdr.kernel_size;
+        old_k_full = NULL;
+    } else {
+        compress_head k_head;
+        memcpy(&k_head, old_k_full, sizeof(k_head));
+        int method = detect_compress_method(k_head);
 
-    if (method == 5) { // BZIP2
-        tools_logi(" Compressing new kernel with BZIP2 (Level 9)...\n");
+        //  DTB (v1/v2)
+        if (header_ver < 3) {
+            int dtb_off = find_dtb_offset(old_k_full, hdr.kernel_size);
+            if (dtb_off > 0) {
+                dtb_size = hdr.kernel_size - dtb_off;
+                extracted_dtb = malloc(dtb_size);
+                memcpy(extracted_dtb, old_k_full + dtb_off, dtb_size);
+                tools_logi("Detected DTB appended to kernel. Size: %u\n", dtb_size);
+            }
+        }
+        free(old_k_full);
+        old_k_full = NULL;
 
-        unsigned int max_out_size = (unsigned int)(raw_k_size * 1.01) + 600;
-        compressed_buf = (uint8_t *)malloc(max_out_size);
-        if (!compressed_buf) {
+        uint8_t *raw_k_buf = (uint8_t *)new_kernel;
+        uint32_t raw_k_size = new_kernel_size;
+
+        final_k_buf = raw_k_buf;
+        final_k_size = raw_k_size;
+
+        if (method == 1) {
+            tools_logi("Compressing new kernel with GZIP...\n");
+            if (compress_gzip(raw_k_buf, raw_k_size, &compressed_buf, &final_k_size) == 0) {
+                final_k_buf = compressed_buf;
+            }
+        }
+        if (method == 2) {
+            tools_logi("Compressing new kernel with LZ4...\n");
+            if (compress_lz4(raw_k_buf, raw_k_size, &compressed_buf, &final_k_size, k_head) == 0) {
+                final_k_buf = compressed_buf;
+            }
+        }
+        if (method == 3) {
+            tools_logi("Compressing new kernel with LZ4 Legacy...\n");
+            if (compress_lz4_le(raw_k_buf, raw_k_size, &compressed_buf, &final_k_size, k_head) == 0) {
+                final_k_buf = compressed_buf;
+            }
+        }
+        if (method == 4) {
+            tools_logi(" Kernel uses zstd, we have not supported it yet, please report to dev\n");
             if (extracted_dtb) free(extracted_dtb);
             fclose(f_orig);
             bootsign_free(sign_mat);
+            avbsign_free_key(avb_key);
             return -1;
         }
 
-        unsigned int final_size = max_out_size;
-        unsigned int source_size = (unsigned int)raw_k_size;
+        if (method == 5) { // BZIP2
+            tools_logi(" Compressing new kernel with BZIP2 (Level 9)...\n");
 
-        int ret = BZ2_bzBuffToBuffCompress((char*)compressed_buf, &final_size, (char*)raw_k_buf, source_size, 9, 0, 30);
+            unsigned int max_out_size = (unsigned int)(raw_k_size * 1.01) + 600;
+            compressed_buf = (uint8_t *)malloc(max_out_size);
+            if (!compressed_buf) {
+                if (extracted_dtb) free(extracted_dtb);
+                fclose(f_orig);
+                bootsign_free(sign_mat);
+                avbsign_free_key(avb_key);
+                return -1;
+            }
 
-        if (ret == BZ_OK) {
-            final_k_buf = compressed_buf;
-            final_k_size = final_size;
-            tools_logi("BZIP2 compression complete. Size: %u bytes\n", final_k_size);
-        } else {
-            tools_loge("BZIP2 compression failed: %d\n", ret);
-            free(compressed_buf);
-            compressed_buf = NULL;
-            if (extracted_dtb) free(extracted_dtb);
-            fclose(f_orig);
-            bootsign_free(sign_mat);
-            return -1;
+            unsigned int final_size = max_out_size;
+            unsigned int source_size = (unsigned int)raw_k_size;
+
+            int ret = BZ2_bzBuffToBuffCompress((char*)compressed_buf, &final_size, (char*)raw_k_buf, source_size, 9, 0, 30);
+
+            if (ret == BZ_OK) {
+                final_k_buf = compressed_buf;
+                final_k_size = final_size;
+                tools_logi("BZIP2 compression complete. Size: %u bytes\n", final_k_size);
+            } else {
+                tools_loge("BZIP2 compression failed: %d\n", ret);
+                free(compressed_buf);
+                compressed_buf = NULL;
+                if (extracted_dtb) free(extracted_dtb);
+                fclose(f_orig);
+                bootsign_free(sign_mat);
+                avbsign_free_key(avb_key);
+                return -1;
+            }
         }
-    }
-    if (method == 6 || method == 7) {
-        tools_logi(" Original was XZ/LZMA. Repacking as GZIP for compatibility...\n");
-        if (compress_gzip(raw_k_buf, raw_k_size, &compressed_buf, &final_k_size) == 0) {
-            final_k_buf = compressed_buf;
-            method = 1;
-            tools_logi("Repacked as GZIP. New Size: %u bytes\n", final_k_size);
-        } else {
-            tools_loge("GZIP compression failed during XZ-to-GZIP conversion.\n");
-            if (extracted_dtb) free(extracted_dtb);
-            fclose(f_orig);
-            bootsign_free(sign_mat);
-            return -1;
+        if (method == 6 || method == 7) {
+            tools_logi(" Original was XZ/LZMA. Repacking as GZIP for compatibility...\n");
+            if (compress_gzip(raw_k_buf, raw_k_size, &compressed_buf, &final_k_size) == 0) {
+                final_k_buf = compressed_buf;
+                method = 1;
+                tools_logi("Repacked as GZIP. New Size: %u bytes\n", final_k_size);
+            } else {
+                tools_loge("GZIP compression failed during XZ-to-GZIP conversion.\n");
+                if (extracted_dtb) free(extracted_dtb);
+                fclose(f_orig);
+                bootsign_free(sign_mat);
+                avbsign_free_key(avb_key);
+                return -1;
+            }
         }
     }
     tools_logi("Final kernel size after compression (if applied): %u bytes\n", final_k_size);
@@ -1250,7 +1369,24 @@ int repack_bootimg_mem_signed(const char *orig_boot_path,
             if (compressed_buf) free(compressed_buf);
             if (extracted_dtb) free(extracted_dtb);
             fclose(f_orig);
+            bootsign_free(sign_mat);
+            avbsign_free_key(avb_key);
             return -5;
+        }
+
+        if (avb_key) {
+            orig_vbmeta = malloc((size_t)old_vbmeta_size);
+            if (!orig_vbmeta ||
+                fseek(f_orig, (long)old_vbmeta_offset, SEEK_SET) != 0 ||
+                fread(orig_vbmeta, 1, (size_t)old_vbmeta_size, f_orig) != (size_t)old_vbmeta_size) {
+                tools_loge("Failed reading original AVB0 metadata for re-signing\n");
+                free(orig_vbmeta);
+                if (compressed_buf) free(compressed_buf);
+                if (extracted_dtb) free(extracted_dtb);
+                fclose(f_orig);
+                avbsign_free_key(avb_key);
+                return -5;
+            }
         }
     }
 
@@ -1292,6 +1428,23 @@ int repack_bootimg_mem_signed(const char *orig_boot_path,
                 tools_logi("Stripping previous BootSignature v1 (%zu bytes) before re-signing\n", old_v1_sig_len);
             }
             for (uint32_t i = rest_sections_end; i > 0; i--) {
+                if (rest_buf_tmp[i - 1] != 0) {
+                    rest_buf_offset = i;
+                    break;
+                }
+            }
+        } else if (avb_key) {
+            /* Exclude the old AVB0 block (if any) so we can overwrite it cleanly with the new signature */
+            uint32_t payload_rest_limit = rest_sections_end;
+            if (has_avb && old_vbmeta_offset >= rest_data_offset) {
+                uint64_t rel_vb = old_vbmeta_offset - rest_data_offset;
+                payload_rest_limit = rel_vb < tail_read_size ? (uint32_t)rel_vb : tail_read_size;
+            } else if (!has_avb && rest_sections_end < tail_read_size &&
+                       bootsign_v1_detect(rest_buf_tmp + rest_sections_end,
+                                          tail_read_size - rest_sections_end, &old_v1_sig_len)) {
+                tools_logi("Stripping previous BootSignature v1 (%zu bytes) before AVB 2.0 signing\n", old_v1_sig_len);
+            }
+            for (uint32_t i = payload_rest_limit; i > 0; i--) {
                 if (rest_buf_tmp[i - 1] != 0) {
                     rest_buf_offset = i;
                     break;
@@ -1496,6 +1649,11 @@ int repack_bootimg_mem_signed(const char *orig_boot_path,
 
     int footer_written = 0;
     uint64_t signed_payload_end = (uint64_t)page_size + (uint64_t)new_k_total_aligned + (uint64_t)rest_sections_end;
+    if (avb_key && !has_avb) {
+        new_image_size = ALIGN(signed_payload_end, (uint64_t)page_size);
+        new_vbmeta_offset = new_image_size;
+    }
+
     if (sign_mat) {
         long current_pos = ftell(f_out);
         if ((uint64_t)current_pos < signed_payload_end) {
@@ -1505,7 +1663,36 @@ int repack_bootimg_mem_signed(const char *orig_boot_path,
                 if (extracted_dtb) free(extracted_dtb);
                 if (rest_buf) free(rest_buf);
                 if (tail_buf) free(tail_buf);
+                free(orig_vbmeta);
                 bootsign_free(sign_mat);
+                avbsign_free_key(avb_key);
+                return -4;
+            }
+        }
+    } else if (avb_key) {
+        /* Pad payload cleanly up to new_vbmeta_offset before hashing & writing new AVB0 */
+        long current_pos = ftell(f_out);
+        if ((uint64_t)current_pos > new_image_size) {
+            tools_loge("Repacked payload (%ld) exceeds AVB image_size (%llu)\n",
+                       current_pos, (unsigned long long)new_image_size);
+            fclose(f_out);
+            if (compressed_buf) free(compressed_buf);
+            if (extracted_dtb) free(extracted_dtb);
+            if (rest_buf) free(rest_buf);
+            if (tail_buf) free(tail_buf);
+            free(orig_vbmeta);
+            avbsign_free_key(avb_key);
+            return -6;
+        }
+        if ((uint64_t)current_pos < new_vbmeta_offset) {
+            if (write_zero_bytes(f_out, (long)(new_vbmeta_offset - (uint64_t)current_pos)) != 0) {
+                fclose(f_out);
+                if (compressed_buf) free(compressed_buf);
+                if (extracted_dtb) free(extracted_dtb);
+                if (rest_buf) free(rest_buf);
+                if (tail_buf) free(tail_buf);
+                free(orig_vbmeta);
+                avbsign_free_key(avb_key);
                 return -4;
             }
         }
@@ -1584,6 +1771,68 @@ int repack_bootimg_mem_signed(const char *orig_boot_path,
         free(sig_der);
         tools_logi("- Signed boot image with BootSignature v1 at offset %llu (%zu bytes)\n",
                    (unsigned long long)signed_payload_end, sig_der_len);
+    } else if (avb_key) {
+        uint8_t *new_vbmeta = NULL;
+        size_t new_vbmeta_size = 0;
+        int avb_rc = avbsign_build_vbmeta(avb_key, &eff_avb_opts, out_boot_path, new_image_size,
+                                          orig_vbmeta, (size_t)old_vbmeta_size,
+                                          &new_vbmeta, &new_vbmeta_size);
+        free(orig_vbmeta);
+        orig_vbmeta = NULL;
+        avbsign_free_key(avb_key);
+        avb_key = NULL;
+        if (avb_rc != 0) {
+            return -7;
+        }
+
+        uint64_t min_final = ALIGN(new_vbmeta_offset + (uint64_t)new_vbmeta_size + AVB_FOOTER_SIZE, (uint64_t)page_size);
+        uint64_t final_total = (uint64_t)orig_total_size;
+        if (has_avb) {
+            if (new_vbmeta_offset + (uint64_t)new_vbmeta_size + AVB_FOOTER_SIZE > final_total) {
+                tools_loge("New AVB0 (%zu bytes at %llu) does not fit in partition image (%llu bytes)\n",
+                           new_vbmeta_size, (unsigned long long)new_vbmeta_offset,
+                           (unsigned long long)final_total);
+                free(new_vbmeta);
+                return -6;
+            }
+        } else if (min_final > final_total) {
+            final_total = min_final;
+        }
+
+        FILE *f_avb = fopen(out_boot_path, "r+b");
+        if (!f_avb || fseek(f_avb, (long)new_vbmeta_offset, SEEK_SET) != 0 ||
+            fwrite(new_vbmeta, 1, new_vbmeta_size, f_avb) != new_vbmeta_size) {
+            if (f_avb) fclose(f_avb);
+            free(new_vbmeta);
+            tools_loge("Cannot write AVB0 VBMeta to %s\n", out_boot_path);
+            return -7;
+        }
+        uint64_t footer_off = final_total - AVB_FOOTER_SIZE;
+        uint64_t after_vb = new_vbmeta_offset + (uint64_t)new_vbmeta_size;
+        if (after_vb < footer_off && write_zero_bytes(f_avb, (long)(footer_off - after_vb)) != 0) {
+            fclose(f_avb);
+            free(new_vbmeta);
+            tools_loge("Cannot zero-pad AVB image %s\n", out_boot_path);
+            return -7;
+        }
+
+        struct avb_footer new_ft;
+        memset(&new_ft, 0, sizeof(new_ft));
+        memcpy(new_ft.magic, AVB_FOOTER_MAGIC, 4);
+        new_ft.version[3] = AVB_FOOTER_VERSION; /* BE32(1) */
+        avb_write_be64(new_ft.image_size, new_image_size);
+        avb_write_be64(new_ft.vbmeta_offset, new_vbmeta_offset);
+        avb_write_be64(new_ft.vbmeta_size, (uint64_t)new_vbmeta_size);
+        if (fwrite(&new_ft, sizeof(new_ft), 1, f_avb) != 1) {
+            fclose(f_avb);
+            free(new_vbmeta);
+            tools_loge("Cannot write AVBf footer to %s\n", out_boot_path);
+            return -7;
+        }
+        fclose(f_avb);
+        tools_logi("- Signed boot image with AVB 2.0 at offset %llu (%zu bytes, footer at %llu)\n",
+                   (unsigned long long)new_vbmeta_offset, new_vbmeta_size, (unsigned long long)footer_off);
+        free(new_vbmeta);
     } else if (has_avb) {
         if (!footer_written) return -6;
         // Fail rather than point the footer at a metadata blob that the repack
@@ -1608,6 +1857,15 @@ int repack_bootimg_signed(const char *orig_boot_path,
                           const char *new_kernel_path,
                           const char *out_boot_path,
                           const bootsign_opts_t *sign_opts) {
+    if (!new_kernel_path) {
+        tools_loge("repack requires a kernel path (-i/--kernel)\n");
+        return -3;
+    }
+    struct stat kst;
+    if (stat(new_kernel_path, &kst) != 0 || !S_ISREG(kst.st_mode)) {
+        tools_loge("New kernel path is not a regular file: %s\n", new_kernel_path);
+        return -3;
+    }
     FILE *f_new_k = fopen(new_kernel_path, "rb");
     if (!f_new_k) {
         tools_loge("Cannot open new kernel %s\n", new_kernel_path);
@@ -1657,18 +1915,16 @@ int patch_bootimg_signed(const char *bootimg_path, const char *kpimg_path, const
     if (!out_boot_path) tools_loge_exit("empty out image path\n");
     if (!superkey && !root_key) tools_loge_exit("empty superkey\n");
 
-    if (sign_opts && (sign_opts->cert_path || sign_opts->key_path)) {
-        if (!sign_opts->cert_path || !sign_opts->key_path) {
-            tools_loge("signing requires both --cert and --key\n");
+    if (sign_opts) {
+        bootsign_material_t *probe_v1 = NULL;
+        avbsign_key_t *probe_avb = NULL;
+        avbsign_opts_t probe_opts;
+        if (load_effective_signer(bootimg_path, sign_opts, &probe_v1, &probe_avb, &probe_opts) != 0) {
             set_log_enable(false);
             return -1;
         }
-        bootsign_material_t *probe = NULL;
-        if (bootsign_load(sign_opts, &probe) != 0) {
-            set_log_enable(false);
-            return -1;
-        }
-        bootsign_free(probe);
+        bootsign_free(probe_v1);
+        avbsign_free_key(probe_avb);
     }
 
     // read the compressed kernel segment from the boot image

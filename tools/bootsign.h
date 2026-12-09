@@ -10,10 +10,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "avbsign.h"
+
 typedef struct {
+    /* BootSignature v1 (X.509 cert + private key) */
     const char *cert_path;
     const char *key_path;
     const char *target_name; /* default: "/boot" */
+    bool force_v1;           /* force BootSignature v1 even if orig boot.img uses AVB 2.0 */
+    /* AVB 2.0 (libavb 1.0 - 1.4: VBMeta AVB0 + Footer AVBf) */
+    bool avb_sign;           /* explicitly requested AVB 2.0 via --avb-* */
+    avbsign_opts_t avb;
 } bootsign_opts_t;
 
 typedef struct bootsign_material bootsign_material_t;

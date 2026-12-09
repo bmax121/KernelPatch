@@ -7,7 +7,7 @@ ifdef DEBUG
     CFLAGS += -DDEBUG -g
 endif
 
-OBJS := image.o kallsym.o kptools.o order.o insn.o patch.o symbol.o kpm.o common.o bootimg.o bootsign.o x86_64.o http_range.o payload.o
+OBJS := image.o kallsym.o kptools.o order.o insn.o patch.o symbol.o kpm.o common.o bootimg.o bootsign.o avbsign.o x86_64.o http_range.o payload.o
 
 LIB_SRCS := $(wildcard lib/*.c) $(wildcard lib/*/*.c)
 LIB_OBJS := $(LIB_SRCS:.c=.o)
@@ -32,6 +32,7 @@ clean:
 	rm -f lib/bearssl/*.o
 	rm -f lib/bz2/*.o
 	rm -f lib/lz4/*.o
+	rm -f lib/mldsa/*.o
 	rm -f lib/sha/*.o
 	rm -f lib/xz/*.o
 	rm -f lib/zstd/*.o
