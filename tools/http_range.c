@@ -3,48 +3,32 @@
  * Copyright (C) 2026 KernelPatch Contributors.
  */
 
-#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
 
 #include "http_range.h"
 #include "common.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
+#include <netdb.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <wincrypt.h>
-typedef SOCKET net_sock_t;
-#define NET_INVALID_SOCK INVALID_SOCKET
-#define net_close(s) closesocket(s)
-#define strcasecmp _stricmp
-#define strncasecmp _strnicmp
-#else
-#include <arpa/inet.h>
-#include <dirent.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <signal.h>
 #include <strings.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
-typedef int net_sock_t;
-#define NET_INVALID_SOCK (-1)
-#define net_close(s) close(s)
-#endif
 
 #include "lib/bearssl/bearssl.h"
 
@@ -83,7 +67,7 @@ typedef struct {
 } insecure_x509_ctx_t;
 
 typedef struct {
-    net_sock_t sock;
+    int sock;
     bool tls_active;
     br_ssl_client_context sc;
     br_x509_minimal_context xc;
@@ -113,79 +97,43 @@ struct http_range_client {
 
 static void net_global_init(void)
 {
-#ifdef _WIN32
-    static bool initialized = false;
-    if (!initialized) {
-        WSADATA wsa;
-        if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) {
-            initialized = true;
-        }
-    }
-#else
     static bool sigpipe_ignored = false;
     if (!sigpipe_ignored) {
         signal(SIGPIPE, SIG_IGN);
         sigpipe_ignored = true;
     }
-#endif
 }
 
 static bool is_transient_sock_err(void)
 {
-#ifdef _WIN32
-    int e = WSAGetLastError();
-    return e == WSAEINTR || e == WSAETIMEDOUT || e == WSAECONNRESET;
-#else
     return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNRESET;
-#endif
 }
 
 static int sock_low_read(void *ctx, unsigned char *buf, size_t len)
 {
-    net_sock_t sock = *(net_sock_t *)ctx;
+    int sock = *(int *)ctx;
     for (;;) {
-#ifdef _WIN32
-        int r = recv(sock, (char *)buf, (int)(len > 0x7fffffffu ? 0x7fffffffu : len), 0);
-#else
         ssize_t r = recv(sock, buf, len, 0);
-#endif
         if (r > 0) return (int)r;
         if (r == 0) return -1;
         if (!is_transient_sock_err()) return -1;
-#ifdef _WIN32
-        if (WSAGetLastError() != WSAEINTR) return -1;
-#else
         if (errno != EINTR) return -1;
-#endif
     }
 }
 
 static int sock_low_write(void *ctx, const unsigned char *buf, size_t len)
 {
-    net_sock_t sock = *(net_sock_t *)ctx;
+    int sock = *(int *)ctx;
     for (;;) {
-#ifdef _WIN32
-        int r = send(sock, (const char *)buf, (int)(len > 0x7fffffffu ? 0x7fffffffu : len), 0);
-#else
         ssize_t r = send(sock, buf, len, 0);
-#endif
         if (r >= 0) return (int)r;
-#ifdef _WIN32
-        if (WSAGetLastError() != WSAEINTR) return -1;
-#else
         if (errno != EINTR) return -1;
-#endif
     }
 }
 
-static int set_sock_timeout(net_sock_t sock, int timeout_sec)
+static int set_sock_timeout(int sock, int timeout_sec)
 {
     if (timeout_sec <= 0) timeout_sec = HTTP_DEFAULT_TIMEOUT;
-#ifdef _WIN32
-    DWORD tv = (DWORD)timeout_sec * 1000u;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
-#else
     struct timeval tv = { .tv_sec = timeout_sec, .tv_usec = 0 };
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -193,51 +141,19 @@ static int set_sock_timeout(net_sock_t sock, int timeout_sec)
     int yes = 1;
     setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
 #endif
-#endif
     return 0;
 }
 
 static uint64_t http_monotonic_ms(void)
 {
-#ifdef _WIN32
-    return (uint64_t)GetTickCount64();
-#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000L);
-#endif
 }
 
-static int connect_with_timeout(net_sock_t sock, const struct sockaddr *addr, socklen_t addrlen, int timeout_ms)
+static int connect_with_timeout(int sock, const struct sockaddr *addr, socklen_t addrlen, int timeout_ms)
 {
     if (timeout_ms <= 0) timeout_ms = HTTP_DEFAULT_TIMEOUT * 1000;
-#ifdef _WIN32
-    u_long nb = 1;
-    if (ioctlsocket(sock, FIONBIO, &nb) != 0) return -1;
-    int rc = connect(sock, addr, (int)addrlen);
-    if (rc == SOCKET_ERROR) {
-        if (WSAGetLastError() != WSAEWOULDBLOCK) return -1;
-        fd_set wfds, efds;
-        FD_ZERO(&wfds);
-        FD_ZERO(&efds);
-        FD_SET(sock, &wfds);
-        FD_SET(sock, &efds);
-        struct timeval tv = {
-            .tv_sec = timeout_ms / 1000,
-            .tv_usec = (timeout_ms % 1000) * 1000,
-        };
-        int sel = select(0, NULL, &wfds, &efds, &tv);
-        if (sel <= 0 || !FD_ISSET(sock, &wfds)) return -1;
-        int so_err = 0;
-        int slen = sizeof(so_err);
-        if (getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&so_err, &slen) != 0 || so_err != 0) {
-            return -1;
-        }
-    }
-    nb = 0;
-    ioctlsocket(sock, FIONBIO, &nb);
-    return 0;
-#else
     int flags = fcntl(sock, F_GETFL, 0);
     if (flags < 0 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) != 0) return -1;
 
@@ -279,10 +195,9 @@ static int connect_with_timeout(net_sock_t sock, const struct sockaddr *addr, so
     }
     if (fcntl(sock, F_SETFL, flags) != 0) return -1;
     return 0;
-#endif
 }
 
-static net_sock_t tcp_connect(const char *host, const char *port, int timeout_sec)
+static int tcp_connect(const char *host, const char *port, int timeout_sec)
 {
     if (timeout_sec <= 0) timeout_sec = HTTP_DEFAULT_TIMEOUT;
     struct addrinfo hints;
@@ -294,14 +209,14 @@ static net_sock_t tcp_connect(const char *host, const char *port, int timeout_se
     int gai = getaddrinfo(host, port, &hints, &res);
     if (gai != 0) {
         tools_loge("DNS lookup failed for %s:%s (%s)\n", host, port, gai_strerror(gai));
-        return NET_INVALID_SOCK;
+        return -1;
     }
 
     int n_addrs = 0;
     for (it = res; it != NULL; it = it->ai_next) n_addrs++;
     uint64_t deadline = http_monotonic_ms() + (uint64_t)timeout_sec * 1000ull;
 
-    net_sock_t sock = NET_INVALID_SOCK;
+    int sock = -1;
     for (it = res; it != NULL; it = it->ai_next) {
         uint64_t now = http_monotonic_ms();
         if (now >= deadline) break;
@@ -312,11 +227,11 @@ static net_sock_t tcp_connect(const char *host, const char *port, int timeout_se
         n_addrs--;
 
         sock = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
-        if (sock == NET_INVALID_SOCK) continue;
+        if (sock < 0) continue;
         set_sock_timeout(sock, timeout_sec);
         if (connect_with_timeout(sock, it->ai_addr, (socklen_t)it->ai_addrlen, slice_ms) == 0) break;
-        net_close(sock);
-        sock = NET_INVALID_SOCK;
+        close(sock);
+        sock = -1;
     }
     freeaddrinfo(res);
     return sock;
@@ -566,9 +481,6 @@ static size_t load_ca_file(ta_vec_t *vec, const char *path)
 static size_t load_ca_path(ta_vec_t *vec, const char *path)
 {
     if (!path || !path[0]) return 0;
-#ifdef _WIN32
-    return load_ca_file(vec, path);
-#else
     struct stat st;
     if (stat(path, &st) != 0) return 0;
     if (!S_ISDIR(st.st_mode)) return load_ca_file(vec, path);
@@ -589,43 +501,22 @@ static size_t load_ca_path(ta_vec_t *vec, const char *path)
     }
     closedir(dir);
     return added;
-#endif
 }
 
-#ifdef _WIN32
-static size_t load_ca_win32_store(ta_vec_t *vec)
+static size_t load_ca_exe_dir(ta_vec_t *vec)
 {
-    typedef HCERTSTORE(WINAPI *pfn_CertOpenSystemStoreA)(HCRYPTPROV_LEGACY, LPCSTR);
-    typedef PCCERT_CONTEXT(WINAPI *pfn_CertEnumCertificatesInStore)(HCERTSTORE, PCCERT_CONTEXT);
-    typedef BOOL(WINAPI *pfn_CertCloseStore)(HCERTSTORE, DWORD);
-
-    HMODULE hCrypt = LoadLibraryA("crypt32.dll");
-    if (!hCrypt) return 0;
-    pfn_CertOpenSystemStoreA pOpen =
-        (pfn_CertOpenSystemStoreA)(void *)GetProcAddress(hCrypt, "CertOpenSystemStoreA");
-    pfn_CertEnumCertificatesInStore pEnum =
-        (pfn_CertEnumCertificatesInStore)(void *)GetProcAddress(hCrypt, "CertEnumCertificatesInStore");
-    pfn_CertCloseStore pClose =
-        (pfn_CertCloseStore)(void *)GetProcAddress(hCrypt, "CertCloseStore");
-
-    size_t added = 0;
-    if (pOpen && pEnum && pClose) {
-        HCERTSTORE store = pOpen(0, "ROOT");
-        if (store) {
-            PCCERT_CONTEXT cert = NULL;
-            while ((cert = pEnum(store, cert)) != NULL) {
-                if (cert->dwCertEncodingType == X509_ASN_ENCODING &&
-                    ta_vec_push_der(vec, cert->pbCertEncoded, cert->cbCertEncoded) == 0) {
-                    added++;
-                }
-            }
-            pClose(store, 0);
-        }
-    }
-    FreeLibrary(hCrypt);
-    return added;
+    char exe_path[4096];
+    ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+    if (len <= 0 || (size_t)len >= sizeof(exe_path)) return 0;
+    exe_path[len] = '\0';
+    char *slash = strrchr(exe_path, '/');
+    if (!slash) return 0;
+    *slash = '\0';
+    char ca_path[sizeof(exe_path) + 32];
+    int n = snprintf(ca_path, sizeof(ca_path), "%s/ca-bundle.crt", exe_path);
+    if (n <= 0 || (size_t)n >= sizeof(ca_path)) return 0;
+    return load_ca_file(vec, ca_path);
 }
-#endif
 
 static int ensure_trust_anchors(http_range_client_t *c)
 {
@@ -661,15 +552,21 @@ static int ensure_trust_anchors(http_range_client_t *c)
             if (c->tas.count > 0) break;
         }
     }
-#ifdef _WIN32
-    if (c->tas.count == 0) {
-        load_ca_win32_store(&c->tas);
-    }
-#endif
 
     if (c->tas.count == 0) {
+        load_ca_exe_dir(&c->tas);
+    }
+
+    if (c->tas.count == 0) {
+#if defined(__MSYS__) || defined(__CYGWIN__)
+        tools_logw("no CA certificates found (ca-bundle.crt missing); falling back to -I/--insecure\n");
+        c->opts.insecure = true;
+        c->tas_loaded = true;
+        return 0;
+#else
         tools_loge("no system CA certificates found (specify --ca-cert, SSL_CERT_FILE, or -I/--insecure)\n");
         return -1;
+#endif
     }
     c->tas_loaded = true;
     return 0;
@@ -834,9 +731,9 @@ static void resolve_proxy(http_range_client_t *c)
 
 static void conn_close(net_conn_t *conn)
 {
-    if (conn->sock != NET_INVALID_SOCK) {
-        net_close(conn->sock);
-        conn->sock = NET_INVALID_SOCK;
+    if (conn->sock >= 0) {
+        close(conn->sock);
+        conn->sock = -1;
     }
     conn->tls_active = false;
     conn->rx_pos = 0;
@@ -960,14 +857,14 @@ static bool is_ip_literal(const char *host)
 
 static int ensure_connected(http_range_client_t *c)
 {
-    if (c->conn.sock != NET_INVALID_SOCK) return 0;
+    if (c->conn.sock >= 0) return 0;
 
     if (c->url.is_https && ensure_trust_anchors(c) != 0) return -1;
 
     const char *dial_host = c->has_proxy ? c->proxy.host : c->url.host;
     const char *dial_port = c->has_proxy ? c->proxy.port : c->url.port;
     c->conn.sock = tcp_connect(dial_host, dial_port, c->opts.timeout_sec);
-    if (c->conn.sock == NET_INVALID_SOCK) {
+    if (c->conn.sock < 0) {
         tools_loge("failed to connect to %s:%s\n", dial_host, dial_port);
         return -1;
     }
@@ -1326,7 +1223,7 @@ int http_range_open(const char *url, const http_range_opts_t *opts, http_range_c
 
     http_range_client_t *c = (http_range_client_t *)calloc(1, sizeof(*c));
     if (!c) return -1;
-    c->conn.sock = NET_INVALID_SOCK;
+    c->conn.sock = -1;
     if (opts) c->opts = *opts;
     if (c->opts.max_retries <= 0) c->opts.max_retries = HTTP_DEFAULT_RETRIES;
     if (c->opts.timeout_sec <= 0) c->opts.timeout_sec = HTTP_DEFAULT_TIMEOUT;

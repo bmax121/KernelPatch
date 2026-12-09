@@ -3,10 +3,10 @@
  * Copyright (C) 2026 KernelPatch Contributors.
  */
 
-#if !defined(_WIN32) && !defined(_FILE_OFFSET_BITS)
+#ifndef _FILE_OFFSET_BITS
 #define _FILE_OFFSET_BITS 64
 #endif
-#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
 
@@ -24,24 +24,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
-
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <direct.h>
-#define strcasecmp _stricmp
-#define strncasecmp _strnicmp
-#define file_seek64(f, off, w) _fseeki64((f), (__int64)(off), (w))
-#define file_tell64(f) ((int64_t)_ftelli64(f))
-#define mkdir_p_one(p) _mkdir(p)
-#else
-#include <strings.h>
-#define file_seek64(f, off, w) fseeko((f), (off_t)(off), (w))
-#define file_tell64(f) ((int64_t)ftello(f))
-#define mkdir_p_one(p) mkdir((p), 0755)
-#endif
 
 /* --- Payload / ZIP constants --- */
 
@@ -138,12 +123,12 @@ static int reader_open(const payload_dump_opts_t *opts, payload_reader_t *r)
         tools_loge("open input failed: %s (%s)\n", opts->source, strerror(errno));
         return -1;
     }
-    if (file_seek64(r->fp, 0, SEEK_END) != 0) {
+    if (fseeko(r->fp, 0, SEEK_END) != 0) {
         fclose(r->fp);
         r->fp = NULL;
         return -1;
     }
-    int64_t sz = file_tell64(r->fp);
+    int64_t sz = (int64_t)ftello(r->fp);
     if (sz <= 0) {
         fclose(r->fp);
         r->fp = NULL;
@@ -160,7 +145,7 @@ static int reader_read(payload_reader_t *r, uint64_t offset, size_t size, void *
     if (offset >= r->size || size > r->size - offset) return -1;
     if (r->is_http) return http_range_read(r->http, offset, size, buf);
 
-    if (file_seek64(r->fp, (int64_t)offset, SEEK_SET) != 0) return -1;
+    if (fseeko(r->fp, (off_t)offset, SEEK_SET) != 0) return -1;
     size_t n = fread(buf, 1, size, r->fp);
     return n == size ? 0 : -1;
 }
@@ -697,7 +682,7 @@ static int write_extents(FILE *fout, const install_op_t *op, uint32_t block_size
         uint64_t ext_bytes = op->extents[i].num_blocks * (uint64_t)block_size;
         uint64_t file_off = op->extents[i].start_block * (uint64_t)block_size;
         if (ext_bytes > data_len - off) return -1;
-        if (file_seek64(fout, (int64_t)file_off, SEEK_SET) != 0) return -1;
+        if (fseeko(fout, (off_t)file_off, SEEK_SET) != 0) return -1;
         if (fwrite(data + off, 1, (size_t)ext_bytes, fout) != (size_t)ext_bytes) return -1;
         off += (size_t)ext_bytes;
     }
@@ -820,13 +805,9 @@ typedef struct {
 
 static uint64_t monotonic_ms(void)
 {
-#ifdef _WIN32
-    return (uint64_t)GetTickCount64();
-#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000L);
-#endif
 }
 
 static void print_extract_progress(const extract_progress_t *p, uint64_t now_ms)
@@ -1001,11 +982,11 @@ static int ensure_dir_exists(const char *path)
         if (tmp[i] == '/' || tmp[i] == '\\') {
             char saved = tmp[i];
             tmp[i] = '\0';
-            if (mkdir_p_one(tmp) != 0 && errno != EEXIST) return -1;
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
             tmp[i] = saved;
         }
     }
-    if (mkdir_p_one(tmp) != 0 && errno != EEXIST) return -1;
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
     return 0;
 }
 

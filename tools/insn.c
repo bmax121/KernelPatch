@@ -82,6 +82,7 @@
 #define SZ_2G 0x80000000
 
 #define BITS_PER_LONG 64
+#define BITS_PER_LONG_LONG 64
 
 static inline uint64_t __ffs64(u64 word)
 {
@@ -106,12 +107,7 @@ static inline uint64_t hweight64(u64 w)
  * position @h. For example
  * GENMASK_ULL(39, 21) gives us the 64bit vector 0x000000ffffe00000.
  */
-#ifndef _WIN32
 #define GENMASK(h, l) (((~0UL) << (l)) & (~0UL >> (BITS_PER_LONG - 1 - (h))))
-#else 
-#define GENMASK GENMASK_ULL
-#define BITS_PER_LONG_LONG 64
-#endif
 #define GENMASK_ULL(h, l) (((~0ULL) << (l)) & (~0ULL >> (BITS_PER_LONG_LONG - 1 - (h))))
 
 /*

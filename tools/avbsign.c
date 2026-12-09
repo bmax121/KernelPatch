@@ -17,10 +17,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
-
 /* =========================================================================
  * Constants & Endian Helpers
  * ========================================================================= */
@@ -75,21 +71,11 @@ static int ci_eq(const char *a, const char *b)
 
 static int fill_random(uint8_t *buf, size_t len)
 {
-#ifdef _WIN32
-    typedef BOOLEAN (WINAPI *rtl_gen_random_fn)(PVOID, ULONG);
-    HMODULE mod = LoadLibraryA("advapi32.dll");
-    if (!mod) return -1;
-    rtl_gen_random_fn fn = (rtl_gen_random_fn)(void *)GetProcAddress(mod, "SystemFunction036");
-    int rc = (fn && fn(buf, (ULONG)len)) ? 0 : -1;
-    FreeLibrary(mod);
-    return rc;
-#else
     FILE *fp = fopen("/dev/urandom", "rb");
     if (!fp) return -1;
     size_t got = fread(buf, 1, len, fp);
     fclose(fp);
     return got == len ? 0 : -1;
-#endif
 }
 
 /* =========================================================================
