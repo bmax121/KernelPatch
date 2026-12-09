@@ -882,7 +882,7 @@ static uint32_t compute_rest_protected_end(const struct boot_img_hdr *hdr, uint3
                                            uint64_t old_vbmeta_size, uint32_t tail_read_size)
 {
     uint64_t end = ALIGN((uint64_t)fmt_size, (uint64_t)page_size);
-    if (hdr->second_size > 0)
+    if (header_ver < 3 && hdr->second_size > 0)
         end += ALIGN((uint64_t)hdr->second_size, (uint64_t)page_size);
     if (extracted_size > 0)
         end += ALIGN((uint64_t)extracted_size, (uint64_t)page_size);
@@ -892,6 +892,14 @@ static uint32_t compute_rest_protected_end(const struct boot_img_hdr *hdr, uint3
     }
     if (header_ver == 2 && hdr->dtb_size > 0)
         end += ALIGN((uint64_t)hdr->dtb_size, (uint64_t)page_size);
+    if (header_ver >= 4) {
+        /* boot_img_hdr_v4.signature_size sits at header offset 1580
+         * (extra_cmdline starts at offset 608 -> 1580 - 608 = 972). */
+        uint32_t sig_size = 0;
+        memcpy(&sig_size, hdr->extra_cmdline + 972, sizeof(sig_size));
+        if (sig_size > 0)
+            end += ALIGN((uint64_t)sig_size, (uint64_t)page_size);
+    }
     if (has_avb && old_vbmeta_offset >= rest_data_offset) {
         uint64_t avb_end = (old_vbmeta_offset - rest_data_offset) + old_vbmeta_size;
         if (avb_end > end)
@@ -900,6 +908,42 @@ static uint32_t compute_rest_protected_end(const struct boot_img_hdr *hdr, uint3
     if (end > tail_read_size)
         end = tail_read_size;
     return (uint32_t)end;
+}
+
+static void sha256_update_rest(SHA256_CTX *ctx, const uint8_t *rest_buf, uint32_t rest_len,
+                               uint64_t offset, uint32_t len)
+{
+    static const BYTE zeros[4096] = { 0 };
+    if (len == 0) return;
+    if (rest_buf && offset < rest_len) {
+        uint32_t avail = rest_len - (uint32_t)offset;
+        uint32_t take = avail < len ? avail : len;
+        sha256_update(ctx, (const BYTE *)(rest_buf + offset), take);
+        len -= take;
+    }
+    while (len > 0) {
+        uint32_t chunk = len > sizeof(zeros) ? (uint32_t)sizeof(zeros) : len;
+        sha256_update(ctx, zeros, chunk);
+        len -= chunk;
+    }
+}
+
+static void sha1_update_rest(SHA1_CTX *ctx, const uint8_t *rest_buf, uint32_t rest_len,
+                             uint64_t offset, uint32_t len)
+{
+    static const BYTE zeros[4096] = { 0 };
+    if (len == 0) return;
+    if (rest_buf && offset < rest_len) {
+        uint32_t avail = rest_len - (uint32_t)offset;
+        uint32_t take = avail < len ? avail : len;
+        sha1_update(ctx, (const BYTE *)(rest_buf + offset), take);
+        len -= take;
+    }
+    while (len > 0) {
+        uint32_t chunk = len > sizeof(zeros) ? (uint32_t)sizeof(zeros) : len;
+        sha1_update(ctx, zeros, chunk);
+        len -= chunk;
+    }
 }
 
 /*
@@ -1062,6 +1106,8 @@ int repack_bootimg_mem(const char *orig_boot_path,
     }
     if (method == 4) {
         tools_logi(" Kernel uses zstd, we have not supported it yet, please report to dev\n");
+        if (extracted_dtb) free(extracted_dtb);
+        fclose(f_orig);
         return -1;
     }
 
@@ -1070,7 +1116,11 @@ int repack_bootimg_mem(const char *orig_boot_path,
 
         unsigned int max_out_size = (unsigned int)(raw_k_size * 1.01) + 600;
         compressed_buf = (uint8_t *)malloc(max_out_size);
-        if (!compressed_buf) return -1;
+        if (!compressed_buf) {
+            if (extracted_dtb) free(extracted_dtb);
+            fclose(f_orig);
+            return -1;
+        }
 
         unsigned int final_size = max_out_size;
         unsigned int source_size = (unsigned int)raw_k_size;
@@ -1085,6 +1135,8 @@ int repack_bootimg_mem(const char *orig_boot_path,
             tools_loge("BZIP2 compression failed: %d\n", ret);
             free(compressed_buf);
             compressed_buf = NULL;
+            if (extracted_dtb) free(extracted_dtb);
+            fclose(f_orig);
             return -1;
         }
     }
@@ -1096,6 +1148,8 @@ int repack_bootimg_mem(const char *orig_boot_path,
             tools_logi("Repacked as GZIP. New Size: %u bytes\n", final_k_size);
         } else {
             tools_loge("GZIP compression failed during XZ-to-GZIP conversion.\n");
+            if (extracted_dtb) free(extracted_dtb);
+            fclose(f_orig);
             return -1;
         }
     }
@@ -1262,79 +1316,87 @@ int repack_bootimg_mem(const char *orig_boot_path,
         tools_logi("Tail no longer fits, growing image to %ld bytes\n", total_size);
     }
 
+    /* Only boot image header versions 0..2 carry an id[8] digest field.
+     * On v3/v4 offset 576..607 lies inside cmdline[1536] and must never be overwritten. */
     uint32_t use_sha256 = is_sha256(hdr.id);
-    int len = use_sha256 ? SHA256_BLOCK_SIZE : SHA1_BLOCK_SIZE;
-    BYTE buf[len];
-    if (use_sha256 != 1 || header_ver <= 3) {
+    if (header_ver < 3 && use_sha256 != 1) {
+        BYTE buf[SHA256_BLOCK_SIZE];
+        uint64_t rest_off = (uint64_t)checksum_aligned;
 
-        if (use_sha256){
+        if (use_sha256) {
             SHA256_CTX ctx;
             sha256_init(&ctx);
-            sha256_update(&ctx, (const BYTE *)final_k_buf, hdr.kernel_size);
+            sha256_update(&ctx, (const BYTE *)final_k_buf, final_k_size);
+            if (extracted_dtb && dtb_size > 0) {
+                sha256_update(&ctx, (const BYTE *)extracted_dtb, dtb_size);
+            }
             sha256_update(&ctx, (const BYTE *)&hdr.kernel_size, 4);
-            sha256_update(&ctx, (const BYTE *)rest_buf, fmt_size);
+            sha256_update_rest(&ctx, rest_buf, rest_data_size, 0, fmt_size);
             sha256_update(&ctx, (const BYTE *)&fmt_size, sizeof(fmt_size));
 
-            sha256_update(&ctx, (const BYTE *)rest_buf + checksum_aligned, hdr.second_size);
+            sha256_update_rest(&ctx, rest_buf, rest_data_size, rest_off, hdr.second_size);
             sha256_update(&ctx, (const BYTE *)&hdr.second_size, 4);
-            tools_logi("second_size=%d\n",hdr.second_size);
-            if (hdr.second_size > 0){
-                checksum_aligned += ALIGN(hdr.second_size , page_size);
+            tools_logi("second_size=%u\n", hdr.second_size);
+            if (hdr.second_size > 0) {
+                rest_off += ALIGN((uint64_t)hdr.second_size, (uint64_t)page_size);
             }
-            //to do extra data
             if (extracted_size) {
-                tools_logi("extracted_size=%d\n",extracted_size);
-                sha256_update(&ctx, (const BYTE *)rest_buf + checksum_aligned, page_size);
+                tools_logi("extracted_size=%u\n", extracted_size);
+                sha256_update_rest(&ctx, rest_buf, rest_data_size, rest_off, extracted_size);
                 sha256_update(&ctx, (const BYTE *)&extracted_size, 4);
-                checksum_aligned += ALIGN(extracted_size , page_size);
+                rest_off += ALIGN((uint64_t)extracted_size, (uint64_t)page_size);
             }
-            if (header_ver == 1 || header_ver == 2){
-                tools_logi("recovery_dtbo_size=%d\n",hdr.recovery_dtbo_size);
-                sha256_update(&ctx, (const BYTE *)rest_buf + checksum_aligned, hdr.recovery_dtbo_size);
+            if (header_ver == 1 || header_ver == 2) {
+                tools_logi("recovery_dtbo_size=%u\n", hdr.recovery_dtbo_size);
+                sha256_update_rest(&ctx, rest_buf, rest_data_size, rest_off, hdr.recovery_dtbo_size);
                 sha256_update(&ctx, (const BYTE *)&hdr.recovery_dtbo_size, 4);
-                checksum_aligned += ALIGN(hdr.recovery_dtbo_size , page_size);
+                rest_off += ALIGN((uint64_t)hdr.recovery_dtbo_size, (uint64_t)page_size);
             }
-            if (header_ver == 2){
-                tools_logi("dtb_size=%d\n",hdr.dtb_size);
-                sha256_update(&ctx, (const BYTE *)rest_buf + checksum_aligned, hdr.dtb_size);
+            if (header_ver == 2) {
+                tools_logi("dtb_size=%u\n", hdr.dtb_size);
+                sha256_update_rest(&ctx, rest_buf, rest_data_size, rest_off, hdr.dtb_size);
                 sha256_update(&ctx, (const BYTE *)&hdr.dtb_size, 4);
             }
 
             sha256_final(&ctx, buf);
             memcpy(hdr.id, buf, 32);
-        }else{
+        } else {
             SHA1_CTX ctx;
             sha1_init(&ctx);
-            sha1_update(&ctx, (const BYTE *)final_k_buf, hdr.kernel_size);
+            sha1_update(&ctx, (const BYTE *)final_k_buf, final_k_size);
+            if (extracted_dtb && dtb_size > 0) {
+                sha1_update(&ctx, (const BYTE *)extracted_dtb, dtb_size);
+            }
             sha1_update(&ctx, (const BYTE *)&hdr.kernel_size, 4);
-            sha1_update(&ctx, (const BYTE *)rest_buf, fmt_size);
+            sha1_update_rest(&ctx, rest_buf, rest_data_size, 0, fmt_size);
             sha1_update(&ctx, (const BYTE *)&fmt_size, sizeof(fmt_size));
 
-
-            sha1_update(&ctx, (const BYTE *)rest_buf + checksum_aligned, hdr.second_size);
+            sha1_update_rest(&ctx, rest_buf, rest_data_size, rest_off, hdr.second_size);
             sha1_update(&ctx, (const BYTE *)&hdr.second_size, 4);
-            if (hdr.second_size > 0){
-                checksum_aligned += ALIGN(hdr.second_size , page_size);
+            if (hdr.second_size > 0) {
+                rest_off += ALIGN((uint64_t)hdr.second_size, (uint64_t)page_size);
             }
-            tools_logi("second_size=%d,offset=%d\n",hdr.second_size, checksum_aligned+rest_data_offset);
-            //to do extra data
+            tools_logi("second_size=%u,offset=%llu\n", hdr.second_size,
+                       (unsigned long long)(rest_off + rest_data_offset));
             if (extracted_size) {
-                tools_logi("extracted_size=%d,offset=%d\n",extracted_size, checksum_aligned+rest_data_offset);
-                sha1_update(&ctx, (const BYTE *)rest_buf + checksum_aligned, page_size);
+                tools_logi("extracted_size=%u,offset=%llu\n", extracted_size,
+                           (unsigned long long)(rest_off + rest_data_offset));
+                sha1_update_rest(&ctx, rest_buf, rest_data_size, rest_off, extracted_size);
                 sha1_update(&ctx, (const BYTE *)&extracted_size, 4);
-                checksum_aligned += ALIGN(extracted_size , page_size);
+                rest_off += ALIGN((uint64_t)extracted_size, (uint64_t)page_size);
             }
 
-            if (header_ver == 1 || header_ver == 2){
-                tools_logi("recovery_dtbo_size=%d,offset=%d\n",hdr.recovery_dtbo_size, checksum_aligned+rest_data_offset);
-                sha1_update(&ctx, (const BYTE *)rest_buf + checksum_aligned, hdr.recovery_dtbo_size);
+            if (header_ver == 1 || header_ver == 2) {
+                tools_logi("recovery_dtbo_size=%u,offset=%llu\n", hdr.recovery_dtbo_size,
+                           (unsigned long long)(rest_off + rest_data_offset));
+                sha1_update_rest(&ctx, rest_buf, rest_data_size, rest_off, hdr.recovery_dtbo_size);
                 sha1_update(&ctx, (const BYTE *)&hdr.recovery_dtbo_size, 4);
-                checksum_aligned += ALIGN(hdr.recovery_dtbo_size , page_size);
+                rest_off += ALIGN((uint64_t)hdr.recovery_dtbo_size, (uint64_t)page_size);
             }
 
-            if (header_ver == 2){
-                tools_logi("dtb_size=%d,dtb_addr=%lu\n",hdr.dtb_size,hdr.dtb_addr);
-                sha1_update(&ctx, (const BYTE *)rest_buf + checksum_aligned, hdr.dtb_size);
+            if (header_ver == 2) {
+                tools_logi("dtb_size=%u,dtb_addr=%llu\n", hdr.dtb_size, (unsigned long long)hdr.dtb_addr);
+                sha1_update_rest(&ctx, rest_buf, rest_data_size, rest_off, hdr.dtb_size);
                 sha1_update(&ctx, (const BYTE *)&hdr.dtb_size, 4);
             }
 

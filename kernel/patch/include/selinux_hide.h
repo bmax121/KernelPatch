@@ -9,7 +9,7 @@
 #include <common.h>
 #define KP_SELINUX_HIDE_MIN_VERSION VERSION(4, 19, 0)
 #define KP_SELINUX_NEW_VERSION VERSION(5, 5, 0)
-#define KP_SELINUX_WITHOUT_SEPOLICY_STATE_VERSION VERSION(6, 6, 0)
+#define KP_SELINUX_WITHOUT_SEPOLICY_STATE_VERSION VERSION(6, 4, 0)
 /* Resolve symbols / cache support state at boot. Never installs hooks. */
 
 static bool selinux_hide_is_supported(void)

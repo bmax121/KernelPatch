@@ -123,7 +123,7 @@ static int handle_dump_ota(const char *prog, int argc, char *argv[])
     };
 
     optind = 1;
-    while (optind < argc) {
+    for (;;) {
         int c = getopt_long(argc, argv, "hlp:o:H:x:t:C:I", longopts, NULL);
         if (c == -1) {
             if (optind < argc && !opts.source) {

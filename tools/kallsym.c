@@ -1028,11 +1028,9 @@ static int correct_addresses_or_offsets_by_banner(kallsym_t *info, char *img, in
         int32_t elem_size = info->has_relative_base ? get_offsets_elem_size(info) : get_addresses_elem_size(info);
         pos = info->_approx_addresses_or_offsets_offset;
 
-        /* Keep the candidate base and indexed banner entry inside the table
-         * and image. end is exclusive; last_candidate is inclusive. */
-        int64_t table_end = info->_approx_addresses_or_offsets_end;
-        if (table_end > imglen) table_end = imglen;
-        int64_t last_candidate = table_end - ((int64_t)index + 1) * elem_size;
+        /* Keep the candidate base and indexed banner entry inside the image.
+         * end is exclusive; last_candidate is inclusive. */
+        int64_t last_candidate = (int64_t)imglen - ((int64_t)index + 1) * elem_size;
         int64_t end64 = (int64_t)pos + 4096 + elem_size;
         if (end64 > last_candidate + 1) end64 = last_candidate + 1;
         if (end64 <= pos) continue;
@@ -1104,8 +1102,14 @@ static int correct_addresses_or_offsets(kallsym_t *info, char *img, int32_t imgl
 
     int32_t elem_size = info->has_relative_base ? get_offsets_elem_size(info) : get_addresses_elem_size(info);
     int32_t start = info->has_relative_base ? info->kallsyms_offsets_offset : info->kallsyms_addresses_offset;
+    int64_t table_bytes = (int64_t)info->kallsyms_num_syms * elem_size;
+    if (start < 0 || table_bytes <= 0 || (int64_t)start + table_bytes > imglen) {
+        tools_logw("resolved symbol table exceeds image bounds (start=0x%08x, nsyms=0x%08x)\n",
+                   start, info->kallsyms_num_syms);
+        return -1;
+    }
     int32_t coverage = (info->_approx_addresses_or_offsets_end - start) / elem_size;
-    if (coverage < info->kallsyms_num_syms) {
+    if (coverage + NSYMS_MAX_GAP < info->kallsyms_num_syms) {
         tools_logw("resolved symbol table only covers 0x%08x entries, but names table has 0x%08x entries\n",
                    coverage, info->kallsyms_num_syms);
         return -1;

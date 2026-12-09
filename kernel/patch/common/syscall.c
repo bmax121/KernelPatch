@@ -504,7 +504,7 @@ static void syscall_dispatch_before(hook_fargs8_t *args, void *udata)
 {
     (void)udata;
     struct pt_regs *regs = (struct pt_regs *)args->arg0;
-    if (!regs) return;
+    if (is_bad_address(regs)) return;
 
     int is_compat = compat_user_mode(regs) ? 1 : 0;
     long nr = syscall_dispatch_nr(regs, args->arg1, is_compat);
@@ -569,7 +569,7 @@ static void syscall_dispatch_after(hook_fargs8_t *args, void *udata)
 {
     (void)udata;
     struct pt_regs *regs = (struct pt_regs *)args->arg0;
-    if (!regs) return;
+    if (is_bad_address(regs)) return;
 
     int is_compat = compat_user_mode(regs) ? 1 : 0;
     /* Use the scno captured by the transit at function entry, not regs->syscallno:

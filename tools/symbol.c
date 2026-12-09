@@ -168,6 +168,7 @@ static int32_t map_pac_boundary_cb(int32_t index, char type, const char *symbol,
 {
     struct map_pac_boundary *range = (struct map_pac_boundary *)userdata;
     if (type != 't' && type != 'T' && type != 'w' && type != 'W') return 0;
+    if (!symbol || symbol[0] == '$' || strstr(symbol, ".cold")) return 0;
     if (offset >= range->hole_end && offset < range->symbol_end) range->symbol_end = offset;
     return 0;
 }

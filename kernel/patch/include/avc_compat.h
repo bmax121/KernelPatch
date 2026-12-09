@@ -14,7 +14,7 @@
  */
 static inline void *kp_avc_denied_avd(void *arg0, void *arg7, void *arg8)
 {
-    if ((uintptr_t)arg0 <= 0xffffffffUL && (uintptr_t)arg7 > 0xffffffffUL)
+    if ((uintptr_t)arg0 <= 0xffffffffUL && (uintptr_t)arg7 >= 0xffff000000000000UL)
         return arg7;
     return arg8;
 }

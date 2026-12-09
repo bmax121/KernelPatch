@@ -677,6 +677,15 @@ static int ensure_trust_anchors(http_range_client_t *c)
 
 /* --- URL & proxy parsing --- */
 
+static bool has_unsafe_url_chars(const char *s, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch <= 0x20 || ch == 0x7f) return true;
+    }
+    return false;
+}
+
 static int parse_url(const char *raw, http_url_t *out)
 {
     memset(out, 0, sizeof(*out));
@@ -727,7 +736,7 @@ static int parse_url(const char *raw, http_url_t *out)
     }
 
     size_t hlen = (size_t)(host_end - host_start);
-    if (hlen == 0 || hlen >= sizeof(out->host)) return -1;
+    if (hlen == 0 || hlen >= sizeof(out->host) || has_unsafe_url_chars(host_start, hlen)) return -1;
     memcpy(out->host, host_start, hlen);
     out->host[hlen] = '\0';
 
@@ -747,6 +756,7 @@ static int parse_url(const char *raw, http_url_t *out)
         snprintf(out->path, sizeof(out->path), "/");
     } else {
         size_t max_path = hash ? (size_t)(hash - auth_end) : strlen(auth_end);
+        if (has_unsafe_url_chars(auth_end, max_path)) return -1;
         if (*auth_end == '?') {
             if (max_path + 2 > sizeof(out->path)) return -1;
             out->path[0] = '/';
@@ -1089,11 +1099,14 @@ static int parse_http_headers(net_conn_t *conn, http_resp_t *resp)
         char *val = trim_ws(colon + 1);
 
         if (strcasecmp(key, "Content-Length") == 0) {
-            char *endp = NULL;
-            uint64_t v = strtoull(val, &endp, 10);
-            if (endp && *endp == '\0') {
-                resp->has_content_length = true;
-                resp->content_length = v;
+            if (isdigit((unsigned char)val[0])) {
+                char *endp = NULL;
+                errno = 0;
+                uint64_t v = strtoull(val, &endp, 10);
+                if (errno == 0 && endp && endp > val && *endp == '\0') {
+                    resp->has_content_length = true;
+                    resp->content_length = v;
+                }
             }
         } else if (strcasecmp(key, "Accept-Ranges") == 0) {
             if (strcasecmp(val, "bytes") == 0) resp->accept_ranges = true;
@@ -1200,6 +1213,24 @@ static int apply_redirect(http_range_client_t *c, const char *location)
 {
     if (!location || !location[0]) return -1;
 
+    if (location[0] == '/' && location[1] == '/') {
+        char full[4600];
+        int n = snprintf(full, sizeof(full), "%s:%s", c->url.is_https ? "https" : "http", location);
+        if (n <= 0 || (size_t)n >= sizeof(full)) return -1;
+        location = full;
+        http_url_t next;
+        if (parse_url(location, &next) != 0) return -1;
+        bool same_origin = (c->url.is_https == next.is_https &&
+                            strcasecmp(c->url.host, next.host) == 0 &&
+                            strcmp(c->url.port, next.port) == 0);
+        c->url = next;
+        if (!same_origin) {
+            conn_close(&c->conn);
+            resolve_proxy(c);
+        }
+        return 0;
+    }
+
     if (strncasecmp(location, "http://", 7) == 0 || strncasecmp(location, "https://", 8) == 0) {
         http_url_t next;
         if (parse_url(location, &next) != 0) return -1;
@@ -1214,12 +1245,15 @@ static int apply_redirect(http_range_client_t *c, const char *location)
         return 0;
     }
 
+    size_t loc_len = strlen(location);
+    if (has_unsafe_url_chars(location, loc_len)) return -1;
+    int n;
     if (location[0] == '/') {
-        snprintf(c->url.path, sizeof(c->url.path), "%s", location);
-        return 0;
+        n = snprintf(c->url.path, sizeof(c->url.path), "%s", location);
+    } else {
+        n = snprintf(c->url.path, sizeof(c->url.path), "/%s", location);
     }
-    snprintf(c->url.path, sizeof(c->url.path), "/%s", location);
-    return 0;
+    return (n > 0 && (size_t)n < sizeof(c->url.path)) ? 0 : -1;
 }
 
 static int probe_remote(http_range_client_t *c)
@@ -1243,9 +1277,8 @@ static int probe_remote(http_range_client_t *c)
             return -1;
         }
 
-        if (use_get_probe && resp.status != 301 && resp.status != 302 && resp.status != 303 &&
-            resp.status != 307 && resp.status != 308) {
-            if (drain_response_body(&c->conn, &resp) != 0) conn_close(&c->conn);
+        if (use_get_probe) {
+            if (drain_response_body(&c->conn, &resp) != 0 || resp.close_after) conn_close(&c->conn);
         } else if (resp.close_after) {
             conn_close(&c->conn);
         }
@@ -1358,6 +1391,14 @@ int http_range_read(http_range_client_t *c, uint64_t offset, size_t size, void *
 
         if (resp.status != 206) {
             tools_loge("expected HTTP 206 Partial Content, got %d for %s\n", resp.status, range_hdr);
+            conn_close(&c->conn);
+            return -1;
+        }
+        uint64_t expected_start = offset + (uint64_t)received;
+        if (resp.has_content_range &&
+            (resp.range_start != expected_start || resp.range_end != end_pos)) {
+            tools_loge("unexpected Content-Range %" PRIu64 "-%" PRIu64 " (expected %" PRIu64 "-%" PRIu64 ")\n",
+                       resp.range_start, resp.range_end, expected_start, end_pos);
             conn_close(&c->conn);
             return -1;
         }
