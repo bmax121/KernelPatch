@@ -51,7 +51,8 @@ void print_usage(char **argv)
         "  -l, --list                       Print all patch informations of kernel image if (-i) specified.\n"
         "                                   Print extra item informations if (-M) specified.\n"
         "                                   Print KernelPatch image informations if (-k) specified.\n"
-        "Unpack kernel: unpack <boot.img>\n  Repack Kernel: repack <boot.img>\n"
+        "Unpack kernel: unpack <boot.img>\n"
+        "  Repack Kernel: repack <boot.img> [-i kernel] [-o new-boot.img] [-c cert] [-k key] [-n /boot]\n"
         "Unpack x86 bzImage: unpack-bzimage <bzImage> <kernel>\n"
         "Repack x86 bzImage: repack-bzimage <bzImage> <output>\n"
         "Extract OTA payload: dump-ota <url_or_file> [-p boot] [-o out] [-l] [-x proxy] [-I]\n"
@@ -72,8 +73,11 @@ void print_usage(char **argv)
         "  -N, --extra-name NAME            Set name of previous extra item.\n"
         "  -V, --extra-event EVENT          Set trigger event of previous extra item.\n"
         "  -A, --extra-args ARGS            Set arguments of previous extra item.\n"
-"  -D, --extra-detach               Detach previous extra item from patches.\n"
-"\n";
+        "  -D, --extra-detach               Detach previous extra item from patches.\n"
+        "  -c, --cert PATH                  X.509 certificate (PEM/DER) to sign patched boot.img (BootSignature v1).\n"
+        "      --key PATH                   Private key (PEM/DER, PKCS#1/PKCS#8 RSA/EC) for signing patched boot.img.\n"
+        "      --sign-name NAME             BootSignature target name (default: /boot).\n"
+        "\n";
     fprintf(stdout, c, version, program_name);
 }
 
@@ -184,12 +188,97 @@ static int handle_dump_ota(const char *prog, int argc, char *argv[])
     return payload_dump(&opts) == 0 ? 0 : 1;
 }
 
+static void print_repack_usage(const char *prog)
+{
+    fprintf(stdout,
+            "Usage: %s repack <orig_boot.img> [Options...]\n\n"
+            "Repack an Android boot image with a new kernel, optionally re-signing it\n"
+            "with an X.509 certificate and private key (Android BootSignature v1).\n\n"
+            "Options:\n"
+            "  -i, --kernel PATH       New kernel image path (default: kernel)\n"
+            "  -o, --out PATH          Output boot image path (default: new-boot.img)\n"
+            "  -c, --cert PATH         X.509 certificate (PEM or DER) for signing\n"
+            "  -k, --key PATH          Private key (PEM or DER, PKCS#1/PKCS#8 RSA/EC)\n"
+            "  -n, --sign-name NAME    BootSignature target name (default: /boot)\n"
+            "  -h, --help              Print this message\n",
+            prog);
+}
+
+static int handle_repack(const char *prog, int argc, char *argv[])
+{
+    const char *orig_boot = NULL;
+    const char *kernel_path = "kernel";
+    const char *out_path = "new-boot.img";
+    bootsign_opts_t sign_opts = { 0 };
+
+    static const struct option longopts[] = {
+        { "help", no_argument, NULL, 'h' },
+        { "kernel", required_argument, NULL, 'i' },
+        { "out", required_argument, NULL, 'o' },
+        { "cert", required_argument, NULL, 'c' },
+        { "key", required_argument, NULL, 'k' },
+        { "sign-name", required_argument, NULL, 'n' },
+        { 0, 0, 0, 0 },
+    };
+
+    optind = 1;
+    for (;;) {
+        int c = getopt_long(argc, argv, "hi:o:c:k:n:", longopts, NULL);
+        if (c == -1) {
+            if (optind < argc && !orig_boot) {
+                orig_boot = argv[optind++];
+                continue;
+            }
+            break;
+        }
+        switch (c) {
+        case 'h':
+            print_repack_usage(prog);
+            return 0;
+        case 'i':
+            kernel_path = optarg;
+            break;
+        case 'o':
+            out_path = optarg;
+            break;
+        case 'c':
+            sign_opts.cert_path = optarg;
+            break;
+        case 'k':
+            sign_opts.key_path = optarg;
+            break;
+        case 'n':
+            sign_opts.target_name = optarg;
+            break;
+        default:
+            print_repack_usage(prog);
+            return 1;
+        }
+    }
+
+    if (!orig_boot) {
+        print_repack_usage(prog);
+        return 1;
+    }
+    if ((sign_opts.cert_path != NULL) != (sign_opts.key_path != NULL)) {
+        tools_loge("repack signing requires both -c/--cert and -k/--key\n");
+        return 1;
+    }
+
+    set_log_enable(true);
+    const bootsign_opts_t *sopts = sign_opts.cert_path ? &sign_opts : NULL;
+    return repack_bootimg_signed(orig_boot, kernel_path, out_path, sopts);
+}
+
 int main(int argc, char *argv[])
 {
     version = (MAJOR << 16) + (MINOR << 8) + PATCH;
     program_name = argv[0];
     if (argc >= 2 && strcmp(argv[1], "dump-ota") == 0) {
         return handle_dump_ota(argv[0], argc - 1, argv + 1);
+    }
+    if (argc >= 2 && strcmp(argv[1], "repack") == 0) {
+        return handle_repack(argv[0], argc - 1, argv + 1);
     }
     if (argc > 3 && strcmp(argv[1], "unpack-bzimage") == 0) {
         set_log_enable(true);
@@ -223,14 +312,11 @@ int main(int argc, char *argv[])
         if (strcmp(argv[1], "unpacknolog") == 0) {
             return extract_kernel(argv[2]);
         } 
-        if (strcmp(argv[1], "repack") == 0) {
-            set_log_enable(true);
-            return repack_bootimg(argv[2], "kernel", "new-boot.img");
-        } 
         if (strcmp(argv[1], "sha1") == 0) {
             return cacluate_sha1(argv[2]);
         }
     }
+    enum { OPT_SIGN_KEY = 1001, OPT_SIGN_NAME = 1002 };
     struct option longopts[] = { { "help", no_argument, NULL, 'h' },
                                  { "version", no_argument, NULL, 'v' },
 
@@ -248,6 +334,10 @@ int main(int argc, char *argv[])
                                  { "out", required_argument, NULL, 'o' },
                                  { "addition", required_argument, NULL, 'a' },
 
+                                 { "cert", required_argument, NULL, 'c' },
+                                 { "key", required_argument, NULL, OPT_SIGN_KEY },
+                                 { "sign-name", required_argument, NULL, OPT_SIGN_NAME },
+
                                  { "embed-extra-path", required_argument, NULL, 'M' },
                                  { "embeded-extra-name", required_argument, NULL, 'E' },
                                  { "extra-type", required_argument, NULL, 'T' },
@@ -255,13 +345,14 @@ int main(int argc, char *argv[])
                                  { "extra-event", required_argument, NULL, 'V' },
                                  { "extra-args", required_argument, NULL, 'A' },
                                  { 0, 0, 0, 0 } };
-    char *optstr = "hvpurdfli:s:S:k:o:a:M:E:T:N:V:A:";
+    char *optstr = "hvpurdfli:s:S:k:o:a:c:M:E:T:N:V:A:";
 
     char *kimg_path = NULL;
     char *kpimg_path = NULL;
     char *out_path = NULL;
     char *superkey = NULL;
     bool root_skey = false;
+    bootsign_opts_t sign_opts = { 0 };
 
     int additional_num = 0;
     const char *additional[16] = { 0 };
@@ -304,6 +395,15 @@ int main(int argc, char *argv[])
         case 'a':
             additional[additional_num++] = optarg;
             break;
+        case 'c':
+            sign_opts.cert_path = optarg;
+            break;
+        case OPT_SIGN_KEY:
+            sign_opts.key_path = optarg;
+            break;
+        case OPT_SIGN_NAME:
+            sign_opts.target_name = optarg;
+            break;
         case 'M':
             config = &extra_configs[extra_config_num++];
             config->is_path = true;
@@ -345,13 +445,22 @@ int main(int argc, char *argv[])
     } else if (cmd == 'p') {
         if (!superkey) root_skey = true;
         set_log_enable(true);
-        if (kimg_path && is_bootimg(kimg_path)) {
+        if ((sign_opts.cert_path != NULL) != (sign_opts.key_path != NULL)) {
+            tools_loge("boot image signing requires both -c/--cert and --key\n");
+            ret = 1;
+        } else if (kimg_path && is_bootimg(kimg_path)) {
+            const bootsign_opts_t *sopts = sign_opts.cert_path ? &sign_opts : NULL;
             tools_logi("detected Android boot image, patching kernel in place\n");
-            ret = patch_bootimg(kimg_path, kpimg_path, out_path, superkey, root_skey, additional, extra_configs,
-                                extra_config_num);
+            ret = patch_bootimg_signed(kimg_path, kpimg_path, out_path, superkey, root_skey, additional, extra_configs,
+                                       extra_config_num, sopts);
         } else {
-            ret = patch_update_img(kimg_path, kpimg_path, out_path, superkey, root_skey, additional, extra_configs,
-                                   extra_config_num);
+            if (sign_opts.cert_path) {
+                tools_loge("-c/--cert and --key are only supported when patching an Android boot image\n");
+                ret = 1;
+            } else {
+                ret = patch_update_img(kimg_path, kpimg_path, out_path, superkey, root_skey, additional, extra_configs,
+                                       extra_config_num);
+            }
         }
     } else if (cmd == 'd') {
         ret = dump_kallsym(kimg_path);

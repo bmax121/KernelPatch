@@ -17,6 +17,7 @@ set(SOURCES
     kpm.c
     common.c
     bootimg.c
+    bootsign.c
     x86_64.c
     http_range.c
     payload.c

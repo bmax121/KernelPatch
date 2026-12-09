@@ -5,6 +5,7 @@
 
 #include <stdint.h>
 
+#include "bootsign.h"
 #include "patch.h"
 
 #define ALIGN(x, a) (((x) + (a) - 1) & ~((a) - 1))
@@ -108,15 +109,27 @@ struct avb_footer {
 int repack_bootimg(const char *orig_boot_path,
                         const char *new_kernel_path,
                         const char *out_boot_path);
+int repack_bootimg_signed(const char *orig_boot_path,
+                          const char *new_kernel_path,
+                          const char *out_boot_path,
+                          const bootsign_opts_t *sign_opts);
 int repack_bootimg_mem(const char *orig_boot_path,
                        const uint8_t *new_kernel, uint32_t new_kernel_size,
                        const char *out_boot_path);
+int repack_bootimg_mem_signed(const char *orig_boot_path,
+                              const uint8_t *new_kernel, uint32_t new_kernel_size,
+                              const char *out_boot_path,
+                              const bootsign_opts_t *sign_opts);
 int extract_kernel(const char *bootimg_path);
 
 int is_bootimg(const char *path);
 int patch_bootimg(const char *bootimg_path, const char *kpimg_path, const char *out_boot_path,
                   const char *superkey, bool root_key, const char **additional,
                   extra_config_t *extra_configs, int extra_config_num);
+int patch_bootimg_signed(const char *bootimg_path, const char *kpimg_path, const char *out_boot_path,
+                         const char *superkey, bool root_key, const char **additional,
+                         extra_config_t *extra_configs, int extra_config_num,
+                         const bootsign_opts_t *sign_opts);
 
 int detect_compress_method(compress_head data);
 int compress_raw_deflate(const uint8_t *in_data, int in_len, uint8_t **out_data, int *out_len);
