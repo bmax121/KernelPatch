@@ -252,6 +252,14 @@ static long call_su_get_safemode()
     return result;
 }
 
+extern int android_is_fastbootd_requested;
+static long call_su_get_fastbootd()
+{
+    int result = android_is_fastbootd_requested;
+    logkfd("[call_su_get_fastbootd] %d\n", result);
+    return result;
+}
+
 extern int load_ap_package_config(void);
 static long call_ap_load_package_config()
 {
@@ -381,6 +389,8 @@ static long supercall(int is_authed, long cmd, long arg1, long arg2, long arg3, 
 #ifdef ANDROID
     case SUPERCALL_SU_GET_SAFEMODE:
         return call_su_get_safemode();
+    case SUPERCALL_SU_GET_FASTBOOTD:
+        return call_su_get_fastbootd();
 #endif
     default:
         break;
