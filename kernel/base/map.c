@@ -189,10 +189,11 @@ static uint64_t __noinline get_or_create_pte(map_data_t *data, uint64_t va, uint
             if (lv != 3) {
                 pxd_pa = map_phys_alloc(data, page_size, page_size);
                 alloc_flag = 1;
+                pxd_desc = pxd_pa | 0x3;
             } else {
                 pxd_pa = pa;
+                pxd_desc = (pxd_pa) | attr_prot;
             }
-            pxd_desc = (pxd_pa) | attr_prot;
             *((uint64_t *)pxd_entry_va) = pxd_desc;
         }
         pxd_va = phys_to_lm(data, pxd_pa);
