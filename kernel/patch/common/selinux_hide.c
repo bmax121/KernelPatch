@@ -991,6 +991,14 @@ int selinux_hide_post_fs_data(const char *args)
     }
     return 0;
 }
+
+void selinux_hide_try_enable_fallback(const char *stage)
+{
+    if (!selinux_hide_approved || selinux_hide_enabled) return;
+    log_boot("selinux_hide: post-fs-data after missed, enabling at %s\n", stage ? stage : "fallback");
+    int rc = selinux_hide_enable();
+    log_boot("selinux_hide: fallback enable rc: %d\n", rc);
+}
 int security_context_to_sid_fn(const char *context, int len, u32 *sid, gfp_t gfp)
 {
     if (selinux_hide_is_without_sepolicy_state_version()) {

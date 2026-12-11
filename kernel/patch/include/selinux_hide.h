@@ -12,15 +12,15 @@
 #define KP_SELINUX_WITHOUT_SEPOLICY_STATE_VERSION VERSION(6, 4, 0)
 /* Resolve symbols / cache support state at boot. Never installs hooks. */
 
-static bool selinux_hide_is_supported(void)
+static inline bool selinux_hide_is_supported(void)
 {
     return kver >= KP_SELINUX_HIDE_MIN_VERSION;
 }
-static bool selinux_hide_is_new_version(void)
+static inline bool selinux_hide_is_new_version(void)
 {
     return kver >= KP_SELINUX_NEW_VERSION;
 }
-static bool selinux_hide_is_without_sepolicy_state_version(void)
+static inline bool selinux_hide_is_without_sepolicy_state_version(void)
 {
     return kver >= KP_SELINUX_WITHOUT_SEPOLICY_STATE_VERSION;
 }
@@ -30,6 +30,10 @@ int selinux_hide_init(void);
 /* Called from report_user_event for the post-fs-data before/after events.
  * args: "before" -> install hooks (also honors the /data/adb/ap file), "after" -> finalize. */
 int selinux_hide_post_fs_data(const char *args);
+
+/* Safety fallback when post-fs-data "after" never arrives (e.g. apd crash or
+ * older manager): enable if "before" already approved and snapshotted. */
+void selinux_hide_try_enable_fallback(const char *stage);
 
 long selinux_hide_control(int state);
 

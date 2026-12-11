@@ -917,6 +917,31 @@ static int kp_blob_count(const unsigned char *blob, size_t len, const char *need
     return count;
 }
 
+static inline bool kp_is_ascii_alpha(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+/* Token-delimited search: require non-alphabetic bytes on both sides so short
+ * root markers do not false-positive inside stock compound SELinux type names
+ * (e.g. "ksu" inside Xiaomi HyperOS "vendor_frameworksutils_launcher" or
+ * "xposed" inside "exposed"), while still matching exact symbols and
+ * underscore-delimited names such as "ksu", "ksu_file", and "magisk_file". */
+static int kp_blob_count_token(const unsigned char *blob, size_t len, const char *needle)
+{
+    size_t n = lib_strlen(needle);
+    int count = 0;
+
+    if (!n || len < n) return 0;
+    for (size_t i = 0; i + n <= len && count < 999; i++) {
+        if (blob[i] != (unsigned char)needle[0]) continue;
+        if (i > 0 && kp_is_ascii_alpha(blob[i - 1])) continue;
+        if (i + n < len && kp_is_ascii_alpha(blob[i + n])) continue;
+        if (lib_memcmp(blob + i, needle, n) == 0) count++;
+    }
+    return count;
+}
+
 /* Names that only appear in a policy once a root manager patched it (the same
  * set the on-device detectors probe for).  Explicit calls on purpose: an array
  * of string pointers inside kpimg is not relocated at load time, so its entries
@@ -925,37 +950,52 @@ static bool kp_blob_is_clean(const void *blob, size_t len)
 {
     int n;
 
-    n = kp_blob_count(blob, len, "magisk");
+    n = kp_blob_count_token(blob, len, "magisk");
     if (n) {
         log_boot("selinux_sepolicy: policy blob carries 'magisk' x%d\n", n);
         return false;
     }
-    n = kp_blob_count(blob, len, "ksu");
+    n = kp_blob_count_token(blob, len, "magiskpolicy");
+    if (n) {
+        log_boot("selinux_sepolicy: policy blob carries 'magiskpolicy' x%d\n", n);
+        return false;
+    }
+    n = kp_blob_count_token(blob, len, "ksu");
     if (n) {
         log_boot("selinux_sepolicy: policy blob carries 'ksu' x%d\n", n);
         return false;
     }
-    n = kp_blob_count(blob, len, "apatch");
+    n = kp_blob_count_token(blob, len, "ksud");
+    if (n) {
+        log_boot("selinux_sepolicy: policy blob carries 'ksud' x%d\n", n);
+        return false;
+    }
+    n = kp_blob_count_token(blob, len, "kernelsu");
+    if (n) {
+        log_boot("selinux_sepolicy: policy blob carries 'kernelsu' x%d\n", n);
+        return false;
+    }
+    n = kp_blob_count_token(blob, len, "apatch");
     if (n) {
         log_boot("selinux_sepolicy: policy blob carries 'apatch' x%d\n", n);
         return false;
     }
-    n = kp_blob_count(blob, len, "supolicy");
+    n = kp_blob_count_token(blob, len, "supolicy");
     if (n) {
         log_boot("selinux_sepolicy: policy blob carries 'supolicy' x%d\n", n);
         return false;
     }
-    n = kp_blob_count(blob, len, "lsposed");
+    n = kp_blob_count_token(blob, len, "lsposed");
     if (n) {
         log_boot("selinux_sepolicy: policy blob carries 'lsposed' x%d\n", n);
         return false;
     }
-    n = kp_blob_count(blob, len, "droidspaces");
+    n = kp_blob_count_token(blob, len, "droidspaces");
     if (n) {
         log_boot("selinux_sepolicy: policy blob carries 'droidspaces' x%d\n", n);
         return false;
     }
-    n = kp_blob_count(blob, len, "xposed");
+    n = kp_blob_count_token(blob, len, "xposed");
     if (n) {
         log_boot("selinux_sepolicy: policy blob carries 'xposed' x%d\n", n);
         return false;
@@ -1479,9 +1519,9 @@ static void kp_log_blob_diag(const char *tag, const void *blob, size_t len)
              kp_blob_count(blob, len, "app_zygote"), kp_blob_count(blob, len, "dex2oat"),
              kp_blob_count(blob, len, "adbroot"));
     log_boot("selinux_sepolicy:   root names: magisk=%d ksu=%d apatch=%d lsposed=%d xposed=%d droidspaces=%d\n",
-             kp_blob_count(blob, len, "magisk"), kp_blob_count(blob, len, "ksu"),
-             kp_blob_count(blob, len, "apatch"), kp_blob_count(blob, len, "lsposed"),
-             kp_blob_count(blob, len, "xposed"), kp_blob_count(blob, len, "droidspaces"));
+             kp_blob_count_token(blob, len, "magisk"), kp_blob_count_token(blob, len, "ksu"),
+             kp_blob_count_token(blob, len, "apatch"), kp_blob_count_token(blob, len, "lsposed"),
+             kp_blob_count_token(blob, len, "xposed"), kp_blob_count_token(blob, len, "droidspaces"));
 }
 
 static bool g_snapshot_dirty;
@@ -1504,7 +1544,8 @@ static void kp_probe_snapshot_domains(void)
     int hits = 0;
 
     if (!g_backup_ready) return;
-    kp_probe_one("u:r:su:s0", &hits);
+    /* Do not probe u:r:su:s0: stock Android 16/17 / OEM policies may ship a
+     * base 'su' type on user builds.  APatch and Magisk both use 'magisk'. */
     kp_probe_one("u:r:ksu:s0", &hits);
     kp_probe_one("u:r:magisk:s0", &hits);
     kp_probe_one("u:r:lsposed:s0", &hits);

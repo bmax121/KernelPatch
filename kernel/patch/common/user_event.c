@@ -37,7 +37,7 @@ int report_user_event(const char *event, const char *args)
         selinux_hide_post_fs_data(safe_args);
     }
     if (lib_strcmp(safe_event, "boot-completed") == 0) {
-
+        selinux_hide_try_enable_fallback("boot-completed");
     }
     if (lib_strcmp(safe_event, "uid_listener") == 0 && lib_strcmp(safe_args, "package-list-updated") == 0) {
         int trust_rc = refresh_trusted_manager_state();
