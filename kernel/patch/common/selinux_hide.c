@@ -69,6 +69,15 @@ extern int android_is_safe_mode;
 static bool selinux_hide_enabled;
 static bool selinux_hide_approved; /* /data/adb/ap/selinux_hide seen at "before" */
 
+typedef int (*selinux_inode_setxattr_old_fn)(struct dentry *dentry, const char *name,
+                                             const void *value, size_t size, int flags);
+typedef int (*selinux_inode_setxattr_new_fn)(void *idmap_or_userns, struct dentry *dentry,
+                                             const char *name, const void *value, size_t size, int flags);
+
+static unsigned long selinux_inode_setxattr_addr;
+static void *orig_inode_setxattr;
+static bool g_inode_setxattr_busy_warned;
+
 typedef int (*remap_pfn_range_fn)(struct vm_area_struct *vma, unsigned long addr, unsigned long pfn,
                                   unsigned long size, unsigned long prot);
 static remap_pfn_range_fn kp_remap_pfn_range;
@@ -445,6 +454,66 @@ static int my_setprocattr(const char *name, void *value, size_t size)
     return rc;
 }
 
+/* ---- inode_setxattr handler ---- */
+
+static int my_inode_setxattr_old(struct dentry *dentry, const char *name,
+                                 const void *value, size_t size, int flags)
+{
+    selinux_inode_setxattr_old_fn orig = (selinux_inode_setxattr_old_fn)orig_inode_setxattr;
+    uid_t uid = current_uid();
+    int rc;
+
+    if (likely(uid < 10000) || !name || lib_strcmp(name, "security.selinux"))
+        return orig(dentry, name, value, size, flags);
+
+    if (selinux_sepolicy_clean_eval_enter(KP_CLEAN_EVAL_SETPROCATTR) == 0) {
+        rc = orig(dentry, name, value, size, flags);
+        selinux_sepolicy_clean_eval_leave();
+    } else {
+        if (!g_inode_setxattr_busy_warned) {
+            g_inode_setxattr_busy_warned = true;
+            logkfw("selinux_hide: inode_setxattr: redirect slots busy, using the stock path\n");
+        }
+        rc = orig(dentry, name, value, size, flags);
+    }
+
+    if (unlikely(selinux_hide_query_log != KP_QLOG_OFF)) {
+        char vbuf[96];
+        kp_qlog_str(vbuf, value, size, sizeof(vbuf) - 1);
+        logkfi("query inode_setxattr uid=%u value=%s rc=%d\n", (unsigned int)uid, vbuf, rc);
+    }
+    return rc;
+}
+
+static int my_inode_setxattr_new(void *idmap_or_userns, struct dentry *dentry, const char *name,
+                                 const void *value, size_t size, int flags)
+{
+    selinux_inode_setxattr_new_fn orig = (selinux_inode_setxattr_new_fn)orig_inode_setxattr;
+    uid_t uid = current_uid();
+    int rc;
+
+    if (likely(uid < 10000) || !name || lib_strcmp(name, "security.selinux"))
+        return orig(idmap_or_userns, dentry, name, value, size, flags);
+
+    if (selinux_sepolicy_clean_eval_enter(KP_CLEAN_EVAL_SETPROCATTR) == 0) {
+        rc = orig(idmap_or_userns, dentry, name, value, size, flags);
+        selinux_sepolicy_clean_eval_leave();
+    } else {
+        if (!g_inode_setxattr_busy_warned) {
+            g_inode_setxattr_busy_warned = true;
+            logkfw("selinux_hide: inode_setxattr: redirect slots busy, using the stock path\n");
+        }
+        rc = orig(idmap_or_userns, dentry, name, value, size, flags);
+    }
+
+    if (unlikely(selinux_hide_query_log != KP_QLOG_OFF)) {
+        char vbuf[96];
+        kp_qlog_str(vbuf, value, size, sizeof(vbuf) - 1);
+        logkfi("query inode_setxattr uid=%u value=%s rc=%d\n", (unsigned int)uid, vbuf, rc);
+    }
+    return rc;
+}
+
 static ssize_t my_sel_read_sidtab_hash_stats(struct file *filp, char __user *buf, size_t count, loff_t *ppos)
 {
     if (selinux_hide_enabled && (!ppos || *ppos == 0))
@@ -714,6 +783,7 @@ static void kp_uninstall_hooks(void)
     orig_sel_read_handle_status = NULL;
     orig_sel_mmap_handle_status = NULL;
     orig_sel_read_sidtab_hash_stats = NULL;
+    orig_inode_setxattr = NULL;
 }
 
 static int selinux_hide_install_hooks(void)
@@ -830,6 +900,15 @@ static int selinux_hide_install_hooks(void)
         }
     }
 
+    if (selinux_inode_setxattr_addr) {
+        void *handler = (kver >= VERSION(5, 12, 0))
+                            ? (void *)my_inode_setxattr_new
+                            : (void *)my_inode_setxattr_old;
+        rc = kp_install_hook(selinux_inode_setxattr_addr, handler,
+                            &orig_inode_setxattr, "selinux_inode_setxattr");
+        log_boot("selinux_hide: installed hook for selinux_inode_setxattr\n");
+        if (rc) goto err;
+    }
     if (sel_read_sidtab_hash_stats_addr) {
         rc = kp_install_hook(sel_read_sidtab_hash_stats_addr, (void *)my_sel_read_sidtab_hash_stats,
                              (void **)&orig_sel_read_sidtab_hash_stats, "sel_read_sidtab_hash_stats");
@@ -1063,6 +1142,7 @@ int selinux_hide_init(void)
     sel_mmap_handle_status_addr = lookup_name_with_suffix("sel_mmap_handle_status");
     sel_read_sidtab_hash_stats_addr = lookup_name_with_suffix("sel_read_sidtab_hash_stats");
     selinux_setprocattr_addr = lookup_name_with_suffix("selinux_setprocattr");
+    selinux_inode_setxattr_addr = lookup_name_with_suffix("selinux_inode_setxattr");
 
     log_boot("selinux_hide: sel_write_context: %llx, sel_write_access: %llx, selinux_setprocattr: %llx\n",
              sel_write_context_addr, sel_write_access_addr, selinux_setprocattr_addr);
