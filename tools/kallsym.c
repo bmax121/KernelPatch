@@ -309,14 +309,6 @@ static int try_find_arm64_relo_table(kallsym_t *info, char *img, int32_t imglen)
         }
     }
 
-    if (info->kernel_base) {
-        tools_logi("arm64 relocation kernel_va: 0x%" PRIx64 ", try: %" PRIx64 "\n", kernel_va, info->kernel_base);
-        kernel_va = info->kernel_base;
-    } else {
-        info->kernel_base = kernel_va;
-        tools_logi("arm64 relocation kernel_va: 0x%" PRIx64 "\n", kernel_va);
-    }
-
     int32_t cand_start = cand - 24 * rela_num;
     int32_t cand_end = cand - 24;
     while (1) {
@@ -330,6 +322,43 @@ static int try_find_arm64_relo_table(kallsym_t *info, char *img, int32_t imglen)
     if (rela_num < ARM64_RELO_MIN_NUM) {
         tools_logw("can't find arm64 relocation table\n");
         return 0;
+    }
+
+    if (!info->kernel_base && imglen >= 64 && uint_unpack(img + 56, 4, 0) == 0x644d5241) {
+        /* An aligned addend can be the 2 MB base below the Image, rather than
+         * the Image VA. Use the arm64 Image header's text_offset to form a
+         * second candidate, but only if every relocation target fits it. */
+        uint64_t text_offset = uint_unpack(img + 8, 8, 0);
+        if (text_offset < 0x200000) {
+            uint64_t first_target = UINT64_MAX;
+            uint64_t last_target = 0;
+            for (int32_t pos = cand_start; pos < cand_end; pos += 24) {
+                uint64_t target = uint_unpack(img + pos, 8, info->is_be);
+                if (!target) continue;
+                if (target < first_target) first_target = target;
+                if (target > last_target) last_target = target;
+            }
+            if (first_target != UINT64_MAX) {
+                uint64_t image_va = (first_target & ~(uint64_t)(0x200000 - 1)) + text_offset;
+                uint64_t last_file_offset = (uint64_t)imglen - 8;
+                int guessed_base_outside = first_target < kernel_va || last_target < kernel_va ||
+                                           last_target - kernel_va > last_file_offset;
+                if (image_va <= first_target && image_va != kernel_va && guessed_base_outside &&
+                    last_target - image_va <= last_file_offset) {
+                    tools_logi("arm64 relocation base adjusted from 0x%" PRIx64 " using Image text_offset\n",
+                               kernel_va);
+                    kernel_va = image_va;
+                }
+            }
+        }
+    }
+
+    if (info->kernel_base) {
+        tools_logi("arm64 relocation kernel_va: 0x%" PRIx64 ", try: %" PRIx64 "\n", kernel_va, info->kernel_base);
+        kernel_va = info->kernel_base;
+    } else {
+        info->kernel_base = kernel_va;
+        tools_logi("arm64 relocation kernel_va: 0x%" PRIx64 "\n", kernel_va);
     }
 
     tools_logi("arm64 relocation table range: [0x%08x, 0x%08x), count: 0x%08x\n", cand_start, cand_end, rela_num);
