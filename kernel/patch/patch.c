@@ -44,7 +44,9 @@ void linux_libs_symbol_init();
 void hotpatch_symbol_init();
 
 int resolve_struct();
+#ifndef KPM_ONLY
 int task_observer();
+#endif
 int hotpatch_init();
 int bypass_kcfi();
 #ifndef KPM_ONLY
@@ -59,7 +61,9 @@ void module_init();
 int selinux_sepolicy_boot_init();
 #endif
 void syscall_init();
+#ifndef KPM_ONLY
 void syscall_dispatch_init();
+#endif
 int kstorage_init();
 #ifndef KPM_ONLY
 int su_compat_init();
@@ -83,9 +87,11 @@ static void before_rest_init(hook_fargs4_t *args, void *udata)
     if ((rc = bypass_kcfi())) goto out;
     log_boot("bypass_kcfi done: %d\n", rc);
 
+#ifndef KPM_ONLY
     /* Must precede su_compat_init so its hook_syscalln_gated calls
      * register with the global dispatcher instead of patching the table. */
     syscall_dispatch_init();
+#endif
 
     if ((rc = resolve_struct())) goto out;
     log_boot("resolve_struct done: %d\n", rc);
@@ -93,10 +99,10 @@ static void before_rest_init(hook_fargs4_t *args, void *udata)
 #ifndef KPM_ONLY
     if ((rc = bypass_selinux())) goto out;
     log_boot("bypass_selinux done: %d\n", rc);
-#endif
 
     if ((rc = task_observer())) goto out;
     log_boot("task_observer done: %d\n", rc);
+#endif
 
     rc = supercall_install();
     log_boot("supercall_install done: %d\n", rc);

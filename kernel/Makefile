@@ -86,11 +86,11 @@ ifdef ANDROID
 	BASE_SRCS += $(wildcard patch/android/*.c)
 endif
 
-# KPM_ONLY: SELinux policy snapshot + hide and the Android user daemon (su /
-# trusted manager / AP package config / boot-stage events) are not part of the
-# KPM host, so keep them out of the link.
+# KPM_ONLY: SELinux policy snapshot + hide, task_ext observer, and the Android
+# user daemon (su / trusted manager / AP package config / boot-stage events)
+# are not part of the KPM host, so keep them out of the link.
 ifdef KPM_ONLY
-	BASE_SRCS := $(filter-out patch/common/accctl.c patch/common/selinux_sepolicy.c patch/common/selinux_hide.c patch/common/sucompat.c patch/common/supercmd.c patch/common/user_event.c patch/android/sepolicy_flags.c patch/android/userd.c,$(BASE_SRCS))
+	BASE_SRCS := $(filter-out patch/common/accctl.c patch/common/selinux_sepolicy.c patch/common/selinux_hide.c patch/common/sucompat.c patch/common/supercmd.c patch/common/taskob.c patch/common/user_event.c patch/android/sepolicy_flags.c patch/android/userd.c,$(BASE_SRCS))
 endif
 
 SRCS += $(BASE_SRCS)

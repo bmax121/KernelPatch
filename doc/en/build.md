@@ -16,9 +16,11 @@ make
 
 `KPM_ONLY=1` keeps only the KPM host: the `SUPERCALL_KPM_*` commands, the
 module loader and the event dispatch. It leaves out the SELinux policy snapshot
-/ hide code and `patch/android/userd.c`, so the su and trusted-manager
-machinery, `/data/adb/ap/kpm` loading and the boot-stage events
-(`pre-exec-init`, `init first/second stage`) are not built.
+/ hide code, `task_observer` (`task_ext`), the global syscall dispatcher
+(`invoke_syscall`/`el0_svc_common`) and `patch/android/userd.c`, so the su and
+trusted-manager machinery, `/data/adb/ap/kpm` loading and the boot-stage events
+(`pre-exec-init`, `init first/second stage`) are not built, minimizing hook
+conflicts with other root managers.
 
 ```shell
 export TARGET_COMPILE=aarch64-none-elf-

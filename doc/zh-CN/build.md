@@ -15,9 +15,11 @@ make
 ### 仅 KPM 编译
 
 `KPM_ONLY=1` 只保留 KPM 宿主：`SUPERCALL_KPM_*` 命令、模块加载器与事件分发。
-SELinux 策略快照 / 隐藏代码以及 `patch/android/userd.c` 不会参与编译，
-因此 su 与 trusted-manager 相关逻辑、`/data/adb/ap/kpm` 加载，
-以及启动阶段事件（`pre-exec-init`、`init first/second stage`）都不包含在内。
+SELinux 策略快照 / 隐藏代码、`task_observer`（`task_ext`）、全局 syscall 分发器
+（`invoke_syscall`/`el0_svc_common`）以及 `patch/android/userd.c` 不会参与编译，
+因此 su 与 trusted-manager 相关逻辑、`/data/adb/ap/kpm` 加载，以及启动阶段事件
+（`pre-exec-init`、`init first/second stage`）都不包含在内，以尽量减少与其他
+root 管理器的 hook 冲突。
 
 ```shell
 export TARGET_COMPILE=aarch64-none-elf-
