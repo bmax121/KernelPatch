@@ -52,7 +52,6 @@
 extern int android_is_safe_mode;
 #endif
 
-#define KP_SELINUX_HIDE_FILE "/data/adb/ap/selinux_hide"
 #define KP_SELINUX_HIDE_STRICT_FILE "/data/adb/ap/selinux_hide_strict"
 
 #define KP_O_RDONLY 0

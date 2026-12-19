@@ -34,8 +34,6 @@
 #include <avc_compat.h>
 #include <avc_policy.h>
 
-#define KP_SELINUX_HIDE_LEGACY_FILE "/data/adb/ap/selinux_hide"
-
 extern void kp_debug_write(const char *fmt, ...);
 
 char all_allow_sctx[SUPERCALL_SCONTEXT_LEN] = { '\0' };
@@ -97,17 +95,6 @@ enum kp_selinux_mode kp_read_selinux_mode(void)
         }
     }
 
-    /* Legacy fallback when /data/adb/ap/config has no selinux_mode entry */
-    filp = filp_open(KP_AVC_MODE_FILE, 0, 0);
-    if (!IS_ERR(filp)) {
-        filp_close(filp, 0);
-        return KP_SELINUX_MODE_AVC;
-    }
-    filp = filp_open(KP_SELINUX_HIDE_LEGACY_FILE, 0, 0);
-    if (!IS_ERR(filp)) {
-        filp_close(filp, 0);
-        return KP_SELINUX_MODE_HIDE;
-    }
     return KP_SELINUX_MODE_MAGISKPOLICY;
 }
 

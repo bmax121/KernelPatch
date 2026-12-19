@@ -25,7 +25,6 @@ int commit_su(uid_t uid, const char *sctx);
 int task_su(pid_t pid, uid_t to_uid, const char *sctx);
 
 #define KP_AP_CONFIG_FILE "/data/adb/ap/config"
-#define KP_AVC_MODE_FILE "/data/adb/ap/avc_mode"
 
 enum kp_selinux_mode {
     KP_SELINUX_MODE_MAGISKPOLICY = 0,
