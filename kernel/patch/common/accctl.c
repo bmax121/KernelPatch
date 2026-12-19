@@ -399,14 +399,26 @@ static void security_compute_av_user_replace(void *a0, void *a1, void *a2, void 
     if (unlikely(avc_mode_enabled)) {
         bool has_state = (kver >= VERSION(4, 18, 0) && kver < VERSION(6, 4, 0));
         u32 ssid = has_state ? (u32)(uintptr_t)a1 : (u32)(uintptr_t)a0;
+        u32 tsid = has_state ? (u32)(uintptr_t)a2 : (u32)(uintptr_t)a1;
+        u16 tclass = has_state ? (u16)(uintptr_t)a3 : (u16)(uintptr_t)a2;
         struct av_decision *avd = has_state ? (struct av_decision *)a4 : (struct av_decision *)a3;
+        if (!avd || is_bad_address(avd)) {
+            return;
+        }
         u32 isid = kp_avc_policy_init_sid();
-        if (isid != SECSID_NULL && ssid == isid && avd && !is_bad_address(avd) &&
-            kp_avc_policy_is_trusted_enforcer()) {
+        if (isid != SECSID_NULL && ssid == isid && kp_avc_policy_is_trusted_enforcer()) {
             avd->allowed = 0xffffffff;
             avd->auditallow = 0;
             avd->auditdeny = 0;
             avd->flags |= AVD_FLAGS_PERMISSIVE;
+            return;
+        }
+        if (kp_avc_is_current_privileged() && kp_avc_policy_has_rules()) {
+            u32 extra = kp_avc_policy_match(ssid, tsid, tclass, false);
+            if (extra) {
+                avd->allowed |= extra;
+                avd->auditdeny &= ~extra;
+            }
         }
     }
 }
