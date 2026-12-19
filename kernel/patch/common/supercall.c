@@ -29,6 +29,7 @@
 #include <predata.h>
 #include <linux/random.h>
 #include <sucompat.h>
+#include <avc_policy.h>
 #include <accctl.h>
 #include <kstorage.h>
 #ifdef ANDROID
@@ -377,6 +378,8 @@ static long supercall(int is_authed, long cmd, long arg1, long arg2, long arg3, 
 
     case SUPERCALL_CONTROL_FEATURE:
         return kp_control_feature_sc((const char __user *)arg1, (int)(long)arg2);
+    case SUPERCALL_AVC_POLICY:
+        return kp_avc_policy_sc(arg1, arg2, arg3, arg4);
 
 #ifdef ANDROID
     case SUPERCALL_SU_GET_SAFEMODE:

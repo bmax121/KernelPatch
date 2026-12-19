@@ -9,6 +9,7 @@
 #include <log.h>
 #include <predata.h>
 #include <sucompat.h>
+#include <accctl.h>
 #include <selinux_hide.h>
 #ifdef ANDROID
 extern int android_is_safe_mode;
@@ -34,6 +35,7 @@ int report_user_event(const char *event, const char *args)
 
     }
     if (lib_strcmp(safe_event, "post-fs-data") == 0){
+        avc_mode_post_fs_data(safe_args);
         selinux_hide_post_fs_data(safe_args);
     }
     if (lib_strcmp(safe_event, "boot-completed") == 0) {

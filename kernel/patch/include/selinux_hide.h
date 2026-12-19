@@ -36,6 +36,7 @@ int selinux_hide_post_fs_data(const char *args);
 void selinux_hide_try_enable_fallback(const char *stage);
 
 long selinux_hide_control(int state);
+int selinux_hide_disable(void);
 
 /* Current query-log level (see the KP_QLOG_* block in selinux_hide.c); read by
  * selinux_sepolicy.c for its level-2 redirect logging. */

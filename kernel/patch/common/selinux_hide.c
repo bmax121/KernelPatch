@@ -21,6 +21,7 @@
 
 #include <selinux_hide.h>
 #include <selinux_sepolicy.h>
+#include <accctl.h>
 
 #include <ktypes.h>
 #include <common.h>
@@ -954,6 +955,10 @@ int selinux_hide_enable(void)
     #ifdef ANDROID
         if (unlikely(android_is_safe_mode)) return -EPERM;
     #endif
+    if (avc_mode_is_enabled()) {
+        log_boot("selinux_hide: disabled while avc_mode is active\n");
+        return -EPERM;
+    }
     if (!selinux_hide_is_supported()) {
         logkfw("selinux_hide: kernel < 4.19, feature not supported\n");
         return -EOPNOTSUPP;
@@ -1025,6 +1030,11 @@ long selinux_hide_control(int state)
 
 int selinux_hide_post_fs_data(const char *args)
 {
+    if (avc_mode_is_enabled()) {
+        log_boot("selinux_hide: avc_mode active, skip %s\n", args ? args : "");
+        selinux_hide_approved = false;
+        return 0;
+    }
     /* "before" resolves ss/ symbols and snapshots the clean boot policy (the
      * live policy is still untouched here); a bare "post-fs-data" event (no
      * args) from older managers is treated the same.  Hooks are installed at
@@ -1032,10 +1042,8 @@ int selinux_hide_post_fs_data(const char *args)
     if (lib_strcmp(args, "before") == 0 || args[0] == '\0') {
         log_boot("selinux_hide: post-fs-data before\n");
 
-        struct file *filp = filp_open(KP_SELINUX_HIDE_FILE, KP_O_RDONLY, 0);
-        if (!IS_ERR(filp)) {
-            filp_close(filp, 0);
-            log_boot("selinux_hide: %s exists\n", KP_SELINUX_HIDE_FILE);
+        if (kp_read_selinux_mode() == KP_SELINUX_MODE_HIDE) {
+            log_boot("selinux_hide: enabled by config\n");
 
             /* Resolve ss/ symbols FIRST: the snapshot below needs the resolved
              * kp_policydb_read/kp_policydb_load_isids. */
@@ -1073,7 +1081,7 @@ int selinux_hide_post_fs_data(const char *args)
 
 void selinux_hide_try_enable_fallback(const char *stage)
 {
-    if (!selinux_hide_approved || selinux_hide_enabled) return;
+    if (avc_mode_is_enabled() || !selinux_hide_approved || selinux_hide_enabled) return;
     log_boot("selinux_hide: post-fs-data after missed, enabling at %s\n", stage ? stage : "fallback");
     int rc = selinux_hide_enable();
     log_boot("selinux_hide: fallback enable rc: %d\n", rc);

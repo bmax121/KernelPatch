@@ -71,6 +71,29 @@ struct kernel_storage
 #define SUPERCALL_KSTORAGE_REMOVE_GROUP 0x1045
 
 #define SUPERCALL_CONTROL_FEATURE 0x1046
+#define SUPERCALL_AVC_POLICY 0x1047
+
+#define KP_AVC_OP_CLEAR 0
+#define KP_AVC_OP_ADD_VTYPE 1
+#define KP_AVC_OP_ADD_ATTR 2
+#define KP_AVC_OP_ADD_RULES 3
+#define KP_AVC_OP_STATS 4
+#define KP_AVC_OP_RESOLVE_CLASS 5
+#define KP_AVC_OP_RESOLVE_PERM 6
+
+#define KP_AVC_RULE_F_SRC_ATTR 0x01
+#define KP_AVC_RULE_F_TGT_ATTR 0x02
+#define KP_AVC_RULE_F_TGT_SELF 0x04
+
+struct kp_avc_rule
+{
+    uint64_t src;
+    uint64_t tgt;
+    uint32_t perms;
+    uint16_t tclass;
+    uint8_t flags;
+    uint8_t reserved;
+};
 
 #define KSTORAGE_SU_LIST_GROUP 0
 #define KSTORAGE_EXCLUDE_LIST_GROUP 1

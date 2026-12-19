@@ -70,6 +70,10 @@ long kp_control_feature_sc(const char __user *uname, int state)
         return selinux_hide_control(state);
     }
 
+    if (!strcmp(name, "avc_mode")) {
+        return avc_mode_control(state);
+    }
+
     if (!strcmp(name, "sucompat_extra") || !strcmp(name, "path_probe")) {
         if (state < 0)
             /* Query: check if the hooks are currently registered. */
